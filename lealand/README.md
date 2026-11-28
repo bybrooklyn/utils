@@ -19,6 +19,7 @@ The listing is only as wide as its longest name. The last column is empty unless
 - **↑ ↓** move one, **ctrl ↑ ↓** move five. **pgup pgdn home end** do what they say.
 - **backspace** goes back to the folder you were in before.
 - **/** jumps to any folder. Type part of its name and press tab.
+- **a folder's name**, typed out in full, goes into it. `src` in a project goes into `src`. Chords come first: if a chord starts with the same letters, the chord runs.
 - **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder and ll comes back after. ↑ ↓ bring back earlier commands.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
@@ -52,11 +53,11 @@ Delete a row to drop a chord. `mkdir` and `mkdir-exit <command>` ask for a folde
 
 ## Jumping
 
-`/` knows every folder under `~` except hidden ones (`~/.config` is the exception), anything a `.gitignore` covers (the same rules tokei and soem use), and build or cache folders like `node_modules`, `target`, `go/pkg` and Wine prefixes. Typos are fine: `/dwonlods` finds Downloads. The rest of the best match shows greyed out as you type, like zsh-autosuggestions.
+`/` knows every folder under `~` except hidden ones (`~/.config` is the exception), anything a `.gitignore` covers (the same rules tokei and soem use), and build or cache folders like `node_modules`, `target`, `go/pkg` and Wine prefixes. It goes six folders deep, two folders into a git repo, and one into `~/Music`, `~/Videos` and `~/My Games`. Past that it was a kernel tree's drivers and a folder per album. Typos are fine: `/dwonlods` finds Downloads. The rest of the best match shows greyed out as you type, like zsh-autosuggestions.
 
 Folders you go to often and recently rank higher. That comes from every `cd` in zsh (a hook in the dotfiles zshrc), every folder you open in ll, and on the first run, the `cd`s in `~/.zsh_history`.
 
-With nothing typed yet, the list is the folders you go to most, so `/` then Tab takes you to the top one. You get 2 seconds after `/` and after the first letter, then 500 ms between letters. Running out cancels. Tab or Enter goes, ↑ ↓ picks another match.
+With nothing typed yet, the list is the folders you go to most, so `/` then Tab takes you to the top one. You get 2 seconds after `/` and after the first letter, then 500 ms between letters. Tab or Enter goes, ↑ ↓ picks another match. Type a folder's whole name and it goes there by itself, right away if no longer name starts the same way, or when the time runs out if one does. Otherwise running out cancels.
 
 ## Opening files
 

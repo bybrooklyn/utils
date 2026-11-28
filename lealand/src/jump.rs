@@ -49,7 +49,7 @@ pub fn start(skip: Vec<String>) -> Arc<Index> {
     let i = ix.clone();
     thread::spawn(move || {
         *i.frec.write().unwrap() = frecency();
-        let file = xdg("XDG_CACHE_HOME", ".cache").join("dirs");
+        let file = xdg("XDG_CACHE_HOME", ".cache").join("dirs-v2"); // v2: the shallower index
         if let Ok(s) = fs::read_to_string(&file) {
             *i.dirs.write().unwrap() = s.lines().map(|l| named(l.into())).collect();
             i.ready.store(true, Ordering::Relaxed);
@@ -75,6 +75,12 @@ fn named(p: PathBuf) -> (PathBuf, String) {
     (p, name)
 }
 
+/// How deep the index goes. Past these it is mostly noise you never jump to: a kernel tree's
+/// drivers, an album per artist, a game's data files.
+const MAX_DEPTH: usize = 6;
+const IN_REPO: usize = 2; // levels below a git repo's root (lealand/src, website/src/data)
+const MEDIA: [&str; 3] = ["Music", "Videos", "My Games"]; // one level: the artist, not the album
+
 fn walk(skip: &[String]) -> Vec<PathBuf> {
     let home = home();
     let mut ov = OverrideBuilder::new(&home);
@@ -82,17 +88,36 @@ fn walk(skip: &[String]) -> Vec<PathBuf> {
         ov.add(&format!("!{g}")).unwrap();
     }
     let config = home.join(".config");
+    let media: Vec<PathBuf> = MEDIA.iter().map(|m| home.join(m)).collect();
+    let repos: Arc<RwLock<Vec<PathBuf>>> = Arc::default();
+    let (h, repos_ref) = (home.clone(), repos.clone());
     let out = Mutex::new(Vec::new());
     let out_ref = &out;
     // hidden folders are skipped like tokei does, except ~/.config, which you do go into
     WalkBuilder::new(&home)
         .add(home.join(".config"))
         .overrides(ov.build().unwrap())
-        .max_depth(Some(12))
-        // ~/.config/app/part, no deeper: below that it's mostly browser and Electron caches
+        .max_depth(Some(MAX_DEPTH))
         .filter_entry(move |e| {
-            e.file_type().is_some_and(|t| t.is_dir())
-                && e.path().strip_prefix(&config).map_or(true, |rest| rest.components().count() <= 2)
+            let p = e.path();
+            if !e.file_type().is_some_and(|t| t.is_dir()) {
+                return false;
+            }
+            // ~/.config/app/part, no deeper: below that it's mostly browser and Electron caches
+            if p.strip_prefix(&config).is_ok_and(|rest| rest.components().count() > 2) {
+                return false;
+            }
+            if media.iter().any(|m| p.strip_prefix(m).is_ok_and(|rest| rest.components().count() > 1)) {
+                return false;
+            }
+            let inside = repos_ref.read().unwrap().iter().find(|r| p.starts_with(r)).map(|r| p.strip_prefix(r).map_or(0, |x| x.components().count()));
+            if inside.is_some_and(|d| d > IN_REPO) {
+                return false;
+            }
+            if inside.is_none() && p != h && p.join(".git").exists() {
+                repos_ref.write().unwrap().push(p.to_path_buf());
+            }
+            true
         })
         .threads(thread::available_parallelism().map_or(8, |n| n.get()))
         .build_parallel()
@@ -176,8 +201,10 @@ impl Index {
     /// count even when they're hidden or ignored.
     pub fn search(&self, q: &str, cwd: &Path, local: &[PathBuf]) -> Vec<PathBuf> {
         let q = q.to_lowercase();
+        let q = q.trim_start_matches('.');
         let frec = self.frec.read().unwrap();
         let dirs = self.dirs.read().unwrap();
+        let home = home();
         let mut best: HashMap<&Path, f64> = HashMap::new();
         let local: Vec<_> = local.iter().map(|p| named(p.clone())).collect();
         let frec_named: Vec<_> = frec.keys().map(|p| named(p.clone())).collect();
@@ -187,13 +214,17 @@ impl Index {
             if best.contains_key(p.as_path()) || p == cwd {
                 continue;
             }
-            let s = if q.is_empty() { 1.0 } else { score(&q, name) };
+            let s = if q.is_empty() { 1.0 } else { score(q, name.trim_start_matches('.')) };
             if s <= 0.0 {
                 continue;
             }
-            let f = frec.get(p).map_or(0.0, |f| (1.0 + f).ln() * 10.0);
-            let near = if p.parent() == Some(cwd) { 15.0 } else { 0.0 };
-            best.insert(p, s + f + near - p.components().count() as f64 * 1.5);
+            // how good the match is decides first; among equally good ones, the places you go, the
+            // folders right here and the shallow ones win
+            let f = frec.get(p).map_or(0.0, |f| (1.0 + f).ln() * 8.0).min(30.0);
+            let near = if p.parent() == Some(cwd) { 12.0 } else { 0.0 };
+            let rel = p.strip_prefix(&home).unwrap_or(p);
+            let media = if MEDIA.iter().any(|m| rel.starts_with(m) && rel != Path::new(m)) { 10.0 } else { 0.0 };
+            best.insert(p, s + f + near - media - rel.components().count() as f64 * 4.0);
         }
         let mut v: Vec<_> = best.into_iter().collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -208,32 +239,41 @@ fn score(q: &str, name: &str) -> f64 {
     }
     if let Some(rest) = name.strip_prefix(q) {
         // "ups" is a whole word of "ups-guard", only the start of "upscale"
-        return if rest.starts_with(['-', '_', '.', ' ']) { 90.0 } else { 80.0 - rest.len() as f64 * 0.5 };
+        let word = if rest.starts_with(['-', '_', '.', ' ']) { 4.0 } else { 0.0 };
+        return 88.0 + word - (rest.len() as f64).min(20.0) * 0.4;
     }
-    if let Some(i) = name.find(q) {
-        return if name.as_bytes()[i - 1].is_ascii_alphanumeric() { 50.0 } else { 65.0 };
+    let n = q.chars().count();
+    if n < 2 {
+        return 0.0; // one letter only finds names that start with it
     }
-    // typos and skipped letters still have to get the first letter about right; this also keeps
-    // the slow checks below off most of the 100k names
-    let first = q.chars().next().unwrap_or(' ');
-    if !name.chars().take(2).any(|c| c == first) {
+    // the start of a later word: "pierce" in "heaven-pierce-her"
+    if let Some(i) = name.match_indices(q).map(|(i, _)| i).find(|&i| !name.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+        return 62.0 - (name.len() - i - n).min(20) as f64 * 0.3;
+    }
+    if n >= 3 && name.contains(q) {
+        return 45.0;
+    }
+    // typos have to get the first letter right; this also keeps the slow check off most names
+    let (qc, nc): (Vec<char>, Vec<char>) = (q.chars().collect(), name.chars().collect());
+    if n < 3 || nc.first() != qc.first() {
         return 0.0;
     }
-    let (qc, nc): (Vec<char>, Vec<char>) = (q.chars().collect(), name.chars().collect());
-    let n = qc.len();
-    if n >= 3 {
-        let max = if n >= 7 { 2 } else { 1 };
-        // typed the start of the name with a typo, or the whole name with one
-        let d = (n - 1..=n + 1).filter(|&l| l <= nc.len()).map(|l| typos(&qc, &nc[..l])).chain([typos(&qc, &nc)]).min();
-        if let Some(d) = d.filter(|&d| d <= max) {
-            return 45.0 - 10.0 * d as f64;
+    let max = if n >= 7 { 2 } else if n >= 4 { 1 } else { 0 };
+    // typed the start of the name with a typo, or the whole name with one
+    let d = (n - 1..=n + 1).filter(|&l| l <= nc.len()).map(|l| typos(&qc, &nc[..l])).chain([typos(&qc, &nc)]).min();
+    if let Some(d) = d.filter(|&d| d <= max && max > 0) {
+        return 50.0 - 12.0 * d as f64;
+    }
+    // skipped letters, close together: "dwnlds" for "downloads", not "novean" in "ni no kuni ii"
+    let mut it = nc.iter().enumerate();
+    let mut last = 0;
+    for c in &qc {
+        match it.find(|(_, x)| *x == c) {
+            Some((i, _)) => last = i,
+            None => return 0.0,
         }
     }
-    let mut it = nc.iter();
-    if n >= 2 && qc.iter().all(|c| it.any(|x| x == c)) {
-        return 25.0;
-    }
-    0.0
+    if last < n * 2 { 20.0 } else { 0.0 }
 }
 
 /// Edits between two words, where swapping two neighbouring letters counts as one.
@@ -264,6 +304,10 @@ mod tests {
         assert!(score("utls", "utils") > 0.0);
         assert_eq!(score("xyz", "downloads"), 0.0);
         assert!(score("ups", "ups-guard") > score("ups", "upscale"));
+        assert_eq!(score("novean", "ni no kuni ii - revenant kingdom"), 0.0);
+        assert_eq!(score("lealand", "ultrakill_ encores i (original game soundtrack)"), 0.0);
+        assert!(score("dwnlds", "downloads") > 0.0);
+        assert!(score("util", "utils") > score("util", "ut"));
     }
 
     /// cargo test --release -- --ignored --nocapture
@@ -278,6 +322,23 @@ mod tests {
             let t = std::time::Instant::now();
             let hits = ix.search(q, std::path::Path::new("/tmp"), &[]);
             println!("{q:<10} {:>6.1} ms  {:?}", t.elapsed().as_secs_f64() * 1000.0, hits.first());
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// cargo test --release -- --ignored --nocapture probe
+    #[test]
+    #[ignore]
+    fn probe() {
+        let ix = super::start(crate::config::SKIP.map(String::from).to_vec());
+        while !ix.ready.load(std::sync::atomic::Ordering::Relaxed) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+        let cwd = std::path::PathBuf::from("/tmp");
+        for q in ["l","le","lea","lealand","s","src","nov","novean","co","conf","config","zs","down","dwnlds","pic","doc","docs","ut","util","utils","dat","data","st","steam","gh","ghostty","vfios","mods"] {
+            let t = std::time::Instant::now();
+            let hits = ix.search(q, &cwd, &[]);
+            println!("{q:<8} {:>4.1}ms {:?}", t.elapsed().as_secs_f64()*1000.0, hits.iter().take(5).map(|p| p.strip_prefix(super::home()).unwrap_or(p).display().to_string()).collect::<Vec<_>>());
         }
     }
 }

@@ -97,6 +97,7 @@ struct App {
     chords: Vec<Chord>,
     pending: String,
     pending_at: Instant,
+    typed: String, // letters typed in a row, for cd'ing into a folder by typing its name
     esc_at: Option<Instant>,
     mode: Mode,
     full: bool,
@@ -341,6 +342,7 @@ impl App {
             chords,
             pending: String::new(),
             pending_at: Instant::now(),
+            typed: String::new(),
             esc_at: None,
             mode: Mode::Browse,
             full: false,
@@ -501,7 +503,12 @@ impl App {
             // 2 s to get going, then 500 ms between letters; running out cancels
             let limit = if q.chars().count() <= 1 { 2000 } else { 500 };
             if at.elapsed() > Duration::from_millis(limit) {
+                // a folder's whole name, typed out, goes there; anything else just closes
+                let to = exact(q, hits).map(|(p, _)| p);
                 self.mode = Mode::Browse;
+                if let Some(p) = to {
+                    self.go(p, None, true);
+                }
             } else if hits.is_empty() && self.index.ready.load(std::sync::atomic::Ordering::Relaxed) {
                 let q = q.clone();
                 self.search(&q); // the index finished loading after the last letter
@@ -635,6 +642,13 @@ impl App {
                         q.push(c);
                         let q = q.clone();
                         self.search(&q);
+                        // the whole name of a folder, and no longer one starting with it: go now
+                        if let Mode::Jump { q, hits, .. } = &self.mode
+                            && let Some((p, true)) = exact(q, hits)
+                        {
+                            self.mode = Mode::Browse;
+                            self.go(p, None, true);
+                        }
                     }
                     (_, key!(backspace)) => {
                         q.pop();
@@ -846,6 +860,7 @@ impl App {
     }
 
     fn search(&mut self, q: &str) {
+        self.typed.clear();
         let local: Vec<PathBuf> = self.entries.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
         let found = self.index.search(q, &self.dir, &local);
         if let Mode::Jump { sel, hits, .. } = &mut self.mode {
@@ -869,6 +884,13 @@ impl App {
 
     /// A chord left waiting for a longer one fires once the gap has passed.
     fn expire(&mut self) {
+        if !self.typed.is_empty() && self.pending_at.elapsed() > self.cfg.gap {
+            let t = std::mem::take(&mut self.typed);
+            if let Some((p, _)) = self.typed_folder(&t) {
+                self.pending.clear();
+                return self.go(p, None, true);
+            }
+        }
         if !self.pending.is_empty() && self.pending_at.elapsed() > self.cfg.gap {
             let p = std::mem::take(&mut self.pending);
             if let Some(act) = self.chords.iter().find(|c| c.keys == p).map(|c| c.act.clone()) {
@@ -882,7 +904,24 @@ impl App {
         if c == ' ' && self.fire_pending() {
             return;
         }
+        if self.pending_at.elapsed() > self.cfg.gap {
+            self.typed.clear();
+        }
         self.pending_at = Instant::now();
+        self.typed.push(c);
+        let chord_ahead = self.chords.iter().any(|ch| ch.keys.starts_with(&self.typed));
+        // a folder here typed out in full goes into it, unless a chord is spelled the same way
+        if !chord_ahead && let Some((p, true)) = self.typed_folder(&self.typed.clone()) {
+            self.typed.clear();
+            self.pending.clear();
+            return self.go(p, None, true);
+        }
+        // spelling out a folder's name ("vfios"): its letters don't set off chords ("fi") on the way
+        let t = self.typed.to_lowercase();
+        if !chord_ahead && self.typed.chars().count() > 1 && self.entries.iter().any(|e| e.dir && e.name.to_lowercase().trim_start_matches('.').starts_with(&t)) {
+            self.pending.clear();
+            return;
+        }
         self.pending.push(c);
         let starts = |p: &str| self.chords.iter().any(|ch| ch.keys.starts_with(p));
         if !starts(&self.pending) {
@@ -900,7 +939,18 @@ impl App {
         }
     }
 
+    /// The folder here whose name is `t` (case and a leading dot aside), and whether it's the only
+    /// folder whose name starts that way.
+    fn typed_folder(&self, t: &str) -> Option<(PathBuf, bool)> {
+        let t = t.to_lowercase();
+        let name = |e: &Entry| e.name.to_lowercase().trim_start_matches('.').to_string();
+        let hit = self.entries.iter().find(|e| e.dir && t.len() > 1 && name(e) == t)?;
+        let longer = self.entries.iter().any(|e| e.dir && name(e).len() > t.len() && name(e).starts_with(&t));
+        Some((hit.path.clone(), !longer))
+    }
+
     fn act(&mut self, act: Action) {
+        self.typed.clear();
         let here = self.dir.to_string_lossy().into_owned();
         match act {
             Action::Quit => {
@@ -2040,4 +2090,15 @@ fn ago(t: Option<SystemTime>) -> String {
 
 fn icon(e: &Entry) -> char {
     icons::icon(&e.name, e.dir, e.link.is_some(), e.mode & 0o111 != 0, false)
+}
+
+/// The top hit when its name is the whole of `q`, and whether no longer name among the hits starts with `q`.
+fn exact(q: &str, hits: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    let q = q.to_lowercase();
+    let q = q.trim_start_matches('.');
+    let name = |p: &PathBuf| p.file_name().map_or(String::new(), |n| n.to_string_lossy().to_lowercase().trim_start_matches('.').to_string());
+    let top = hits.first().filter(|p| !q.is_empty() && name(p) == q)?;
+    // the same name deeper down doesn't count: the top one is the one you meant
+    let unique = !hits[1..].iter().any(|p| name(p).len() > q.len() && name(p).starts_with(q));
+    Some((top.clone(), unique))
 }
