@@ -879,8 +879,8 @@ impl App {
             MouseEventKind::Moved => self.hover = self.crumb_hit(&m),
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::ScrollDown => self.step(3),
-            MouseEventKind::Down(MouseButton::Back) => self.go_back(),
-            MouseEventKind::Down(MouseButton::Forward) => self.go_forward(),
+            MouseEventKind::Down(MouseButton::X1) => self.go_back(),
+            MouseEventKind::Down(MouseButton::X2) => self.go_forward(),
             MouseEventKind::Down(MouseButton::Left) if m.row == self.head_at.y => {
                 // a breadcrumb: go up to that folder, with the cursor on the way back down
                 if let Some(i) = self.crumb_hit(&m) {

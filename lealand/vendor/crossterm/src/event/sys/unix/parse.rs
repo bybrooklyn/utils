@@ -791,10 +791,10 @@ fn parse_cb(cb: u8) -> io::Result<(MouseEventKind, KeyModifiers)> {
         (6, false) => MouseEventKind::ScrollLeft,
         (7, false) => MouseEventKind::ScrollRight,
         // lealand patch: the side buttons, which upstream drops
-        (8, false) => MouseEventKind::Down(MouseButton::Back),
-        (9, false) => MouseEventKind::Down(MouseButton::Forward),
-        (8, true) => MouseEventKind::Drag(MouseButton::Back),
-        (9, true) => MouseEventKind::Drag(MouseButton::Forward),
+        (8, false) => MouseEventKind::Down(MouseButton::X1),
+        (9, false) => MouseEventKind::Down(MouseButton::X2),
+        (8, true) => MouseEventKind::Drag(MouseButton::X1),
+        (9, true) => MouseEventKind::Drag(MouseButton::X2),
         // We do not support other buttons.
         _ => return Err(could_not_parse_event_error()),
     };
@@ -1113,7 +1113,7 @@ mod tests {
     #[test]
     fn test_parse_side_buttons() {
         // xterm reports buttons 8 and 9 (back, forward) as 128 and 129
-        for (code, button) in [(b"128", MouseButton::Back), (b"129", MouseButton::Forward)] {
+        for (code, button) in [(b"128", MouseButton::X1), (b"129", MouseButton::X2)] {
             let seq = [b"\x1B[<".as_slice(), code, b";5;3M"].concat();
             assert_eq!(
                 parse_event(&seq, false).unwrap(),

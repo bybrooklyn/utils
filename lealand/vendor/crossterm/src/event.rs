@@ -827,10 +827,11 @@ pub enum MouseButton {
     Right,
     /// Middle mouse button.
     Middle,
-    /// Back side button (xterm button 8). Patched in for lealand.
-    Back,
-    /// Forward side button (xterm button 9). Patched in for lealand.
-    Forward,
+    /// The first extra ("back") mouse button, xterm button 8. Patched in for lealand, named as in
+    /// crossterm-rs/crossterm#1117 so this copy can go once that is released.
+    X1,
+    /// The second extra ("forward") mouse button, xterm button 9.
+    X2,
 }
 
 bitflags! {

@@ -25,6 +25,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# crossterm with the mouse side buttons (back/forward) decoded; upstream drops them
+# crossterm with the mouse side buttons (back/forward) decoded; upstream drops them until
+# crossterm-rs/crossterm#1117 is released, then this and vendor/ can go
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm" }
