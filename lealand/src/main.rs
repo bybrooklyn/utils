@@ -41,7 +41,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Esc twice within this long quits.
 const ESC_GAP: Duration = Duration::from_millis(400);
@@ -129,6 +129,7 @@ struct App {
     outro_skipped: bool,
     body_top: u16,
     head_at: Rect, // where the breadcrumbs were drawn, so they can be clicked
+    hover: Option<usize>, // the breadcrumb under the pointer
     click_at: Option<Instant>,
     animate: bool,
     done: bool,
@@ -376,6 +377,7 @@ impl App {
             outro_skipped: false,
             body_top: 0,
             head_at: Rect::default(),
+            hover: None,
             click_at: None,
             animate: true,
             done: false,
@@ -553,6 +555,7 @@ impl App {
             self.fwd.clear(); // a new way forward forgets the old one, like a browser
         }
         self.dir = dir.clone();
+        self.hover = None; // the crumbs moved under the pointer
         self.sel = select.and_then(|n| entries.iter().position(|e| e.name == n)).unwrap_or(0);
         self.entries = entries;
         self.scroll = 0;
@@ -564,9 +567,9 @@ impl App {
     }
 
     /// Back to where you were (backspace, or the mouse's back button). The cursor lands on the
-    /// folder you came out of when it is in there.
+    /// folder you came out of when it is in there. Folders deleted since are skipped.
     fn go_back(&mut self) {
-        let Some(prev) = self.back.pop() else { return };
+        let Some(prev) = pop_live(&mut self.back, &self.dir) else { return };
         let here = self.dir.clone();
         self.go(prev, None, false);
         if self.dir != here {
@@ -577,7 +580,7 @@ impl App {
 
     /// Undoes a go_back (the mouse's forward button).
     fn go_forward(&mut self) {
-        let Some(next) = self.fwd.pop() else { return };
+        let Some(next) = pop_live(&mut self.fwd, &self.dir) else { return };
         let here = self.dir.clone();
         self.go(next, None, false);
         if self.dir != here {
@@ -869,33 +872,21 @@ impl App {
             self.cascade = None;
         }
         if !matches!(self.mode, Mode::Browse) {
+            self.hover = None;
             return;
         }
         match m.kind {
+            MouseEventKind::Moved => self.hover = self.crumb_hit(&m),
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::ScrollDown => self.step(3),
             MouseEventKind::Down(MouseButton::Back) => self.go_back(),
             MouseEventKind::Down(MouseButton::Forward) => self.go_forward(),
             MouseEventKind::Down(MouseButton::Left) if m.row == self.head_at.y => {
                 // a breadcrumb: go up to that folder, with the cursor on the way back down
-                let x = m.column.saturating_sub(self.head_at.x) as usize;
-                if m.column >= self.head_at.x + self.head_at.width {
-                    return;
-                }
-                // the spans are the logo (CRUMB_LEAD of them), then crumb, separator, crumb, ...
-                let parts = self.crumb_parts();
-                let mut at = 0;
-                for (s, span) in self.crumbs().spans.iter().enumerate() {
-                    let w = span.width();
-                    let crumb = s.checked_sub(CRUMB_LEAD).filter(|k| k % 2 == 0).map(|k| k / 2);
-                    if (at..at + w).contains(&x) {
-                        if let Some(i) = crumb.filter(|&i| i + 1 < parts.len()) {
-                            let child = parts[i + 1].1.file_name().map(|n| n.to_string_lossy().into_owned());
-                            self.go(parts[i].1.clone(), child, true);
-                        }
-                        return;
-                    }
-                    at += w;
+                if let Some(i) = self.crumb_hit(&m) {
+                    let parts = self.crumb_parts();
+                    let child = parts[i + 1].1.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.go(parts[i].1.clone(), child, true);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1573,36 +1564,22 @@ impl App {
     }
 
     /// lealand, then the path as ~ › utils › lealand with the folder you're in brightest.
-    /// Each breadcrumb's name and the folder it stands for: ~ or / first, then each folder down.
     fn crumb_parts(&self) -> Vec<(String, PathBuf)> {
-        let path = tilde(&self.dir);
-        let (mut at, mut parts) = match path.strip_prefix('~') {
-            Some(_) => (jump::home(), vec![("~".to_string(), jump::home())]),
-            None => (PathBuf::from("/"), vec![("/".to_string(), PathBuf::from("/"))]),
-        };
-        for p in path.trim_start_matches('~').split('/').filter(|p| !p.is_empty()) {
-            at.push(p);
-            parts.push((p.to_string(), at.clone()));
-        }
-        parts
+        crumb_parts(&self.dir, &jump::home())
     }
 
     fn crumbs(&self) -> Line<'static> {
-        let mut spans = vec![
-            Span::styled("   \u{f06c} ", Style::new().fg(pal::DIR)),
-            Span::styled("lealand", Style::new().fg(pal::DIR).add_modifier(Modifier::ITALIC)),
-            Span::raw("   "),
-        ];
-        let parts = self.crumb_parts();
-        let last = parts.len().saturating_sub(1);
-        for (i, (p, _)) in parts.into_iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::styled(CRUMB_SEP, Style::new().fg(pal::FAINT)));
-            }
-            spans.push(if i == last { Span::styled(p, Style::new().fg(pal::TEXT).bold()) } else { Span::styled(p, Style::new().fg(pal::DIM)) });
+        crumb_line(self.crumb_parts(), self.hover, git_summary(&self.git))
+    }
+
+    /// The crumb a mouse event is over, if it is one you can go up to (not the folder you're in).
+    fn crumb_hit(&self, m: &MouseEvent) -> Option<usize> {
+        let h = self.head_at;
+        if m.row != h.y || m.column < h.x || m.column >= h.x + h.width {
+            return None;
         }
-        spans.push(git_summary(&self.git));
-        Line::from(spans)
+        let parts = self.crumb_parts();
+        crumb_at(&parts, usize::from(m.column - h.x)).filter(|&i| i + 1 < parts.len())
     }
 
     fn status(&self) -> Line<'static> {
@@ -1786,8 +1763,8 @@ const CHROME: u16 = 5;
 /// Columns around the name in a row: margin, marker, gap, icon, 2, then 4 before the size (9),
 /// 4 before the date (9), 3 before git (1) and 2 before the flags.
 const ROW_FIXED: usize = 38;
-/// The breadcrumbs: spans before the first crumb (the logo), and what goes between crumbs.
-const CRUMB_LEAD: usize = 3;
+/// The header: the logo before the first breadcrumb, and what goes between them.
+const CRUMB_LOGO: [&str; 3] = ["   \u{f06c} ", "lealand", "   "];
 const CRUMB_SEP: &str = " › ";
 
 
@@ -2107,6 +2084,70 @@ fn detach(mut c: Command) -> io::Result<()> {
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
 }
 
+/// Each breadcrumb's name and the folder it stands for: ~ (or / outside home), then each folder
+/// down to `dir`.
+fn crumb_parts(dir: &Path, home: &Path) -> Vec<(String, PathBuf)> {
+    let (mut at, rest) = match dir.strip_prefix(home) {
+        Ok(rest) => (home.to_path_buf(), rest),
+        Err(_) => (PathBuf::from("/"), dir.strip_prefix("/").unwrap_or(dir)),
+    };
+    let mut parts = vec![(if at == home { "~" } else { "/" }.to_string(), at.clone())];
+    for c in rest.components() {
+        at.push(c);
+        parts.push((c.as_os_str().to_string_lossy().into_owned(), at.clone()));
+    }
+    parts
+}
+
+/// The header: the logo, then the crumbs. The one under the pointer is underlined.
+fn crumb_line(parts: Vec<(String, PathBuf)>, hover: Option<usize>, git: Span<'static>) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(CRUMB_LOGO[0], Style::new().fg(pal::DIR)),
+        Span::styled(CRUMB_LOGO[1], Style::new().fg(pal::DIR).add_modifier(Modifier::ITALIC)),
+        Span::raw(CRUMB_LOGO[2]),
+    ];
+    let last = parts.len().saturating_sub(1);
+    for (i, (p, _)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(CRUMB_SEP, Style::new().fg(pal::FAINT)));
+        }
+        let style = if i == last {
+            Style::new().fg(pal::TEXT).bold()
+        } else if hover == Some(i) {
+            Style::new().fg(pal::TEXT).underlined()
+        } else {
+            Style::new().fg(pal::DIM)
+        };
+        spans.push(Span::styled(p, style));
+    }
+    spans.push(git);
+    Line::from(spans)
+}
+
+/// Which crumb is at column `x` of the header (as laid out by crumb_line), if any.
+fn crumb_at(parts: &[(String, PathBuf)], x: usize) -> Option<usize> {
+    let mut at: usize = CRUMB_LOGO.iter().map(|s| s.width()).sum();
+    for (i, (name, _)) in parts.iter().enumerate() {
+        let w = name.width();
+        if (at..at + w).contains(&x) {
+            return Some(i);
+        }
+        at += w + CRUMB_SEP.width();
+    }
+    None
+}
+
+/// Takes the newest place off a back or forward list that is worth going to: one that is still
+/// a folder and isn't where you are now. Dead ones are dropped on the way.
+fn pop_live(stack: &mut Vec<PathBuf>, here: &Path) -> Option<PathBuf> {
+    while let Some(p) = stack.pop() {
+        if p != here && p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn tilde(p: &Path) -> String {
     let home = jump::home();
     match p.strip_prefix(&home) {
@@ -2173,4 +2214,71 @@ fn exact(q: &str, hits: &[PathBuf]) -> Option<(PathBuf, bool)> {
     // the same name deeper down doesn't count: the top one is the one you meant
     let unique = !hits[1..].iter().any(|p| name(p).len() > q.len() && name(p).starts_with(q));
     Some((top.clone(), unique))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(parts: &[(String, PathBuf)]) -> Vec<&str> {
+        parts.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn crumbs_under_home() {
+        let home = Path::new("/home/me");
+        let parts = crumb_parts(Path::new("/home/me/utils/lealand"), home);
+        assert_eq!(names(&parts), ["~", "utils", "lealand"]);
+        assert_eq!(parts[0].1, home);
+        assert_eq!(parts[1].1, Path::new("/home/me/utils"));
+        assert_eq!(parts[2].1, Path::new("/home/me/utils/lealand"));
+        assert_eq!(names(&crumb_parts(home, home)), ["~"]);
+    }
+
+    #[test]
+    fn crumbs_outside_home() {
+        let home = Path::new("/home/me");
+        let parts = crumb_parts(Path::new("/etc/systemd"), home);
+        assert_eq!(names(&parts), ["/", "etc", "systemd"]);
+        assert_eq!(parts[1].1, Path::new("/etc"));
+        assert_eq!(names(&crumb_parts(Path::new("/"), home)), ["/"]);
+        // a sibling that only shares a prefix with home isn't in it
+        assert_eq!(names(&crumb_parts(Path::new("/home/me2"), home)), ["/", "home", "me2"]);
+        assert_eq!(names(&crumb_parts(Path::new("/home"), home)), ["/", "home"]);
+    }
+
+    /// crumb_at must agree with what crumb_line draws, column for column.
+    #[test]
+    fn clicks_land_on_the_drawn_crumbs() {
+        let home = Path::new("/home/me");
+        for dir in ["/home/me/a/日本語/c", "/home/me", "/", "/usr/local/share"] {
+            let parts = crumb_parts(Path::new(dir), home);
+            let line = crumb_line(parts.clone(), None, Span::raw(" +3"));
+            let mut x = 0;
+            for (s, span) in line.spans.iter().enumerate() {
+                let crumb = s.checked_sub(CRUMB_LOGO.len()).filter(|k| k % 2 == 0).map(|k| k / 2).filter(|&i| i < parts.len());
+                for col in x..x + span.width() {
+                    assert_eq!(crumb_at(&parts, col), crumb, "{dir} column {col}");
+                }
+                x += span.width();
+            }
+            assert_eq!(crumb_at(&parts, x + 5), None);
+        }
+    }
+
+    #[test]
+    fn history_skips_dead_and_current_folders() {
+        let root = env::temp_dir().join(format!("lealand-test-{}", std::process::id()));
+        let (a, b, gone) = (root.join("a"), root.join("b"), root.join("gone"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut stack = vec![a.clone(), b.clone(), gone.clone(), b.clone()];
+        // b is where we are and gone was deleted, so all three on top are dropped to reach a
+        assert_eq!(pop_live(&mut stack, &b), Some(a.clone()));
+        assert!(stack.is_empty());
+        let mut stack = vec![a.clone(), gone];
+        assert_eq!(pop_live(&mut stack, &b), Some(a));
+        assert_eq!(pop_live(&mut stack, &b), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
