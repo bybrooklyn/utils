@@ -23,6 +23,9 @@ The listing is only as wide as its longest name. The last column is empty unless
 - **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder and ll comes back after. ↑ ↓ bring back earlier commands.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
+  Click a breadcrumb in the header to go up to that folder. The back and forward side buttons
+  step through where you've been, like a browser. (lealand carries a small patch to crossterm in
+  `vendor/crossterm` for these, since upstream drops the side buttons.)
 
 ## Chords
 

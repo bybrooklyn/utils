@@ -94,6 +94,7 @@ struct App {
     scroll: usize,
     rows: usize,
     back: Vec<PathBuf>,
+    fwd: Vec<PathBuf>, // where back came from, for the mouse's forward button
     chords: Vec<Chord>,
     pending: String,
     pending_at: Instant,
@@ -127,6 +128,7 @@ struct App {
     outro: Option<Instant>,
     outro_skipped: bool,
     body_top: u16,
+    head_at: Rect, // where the breadcrumbs were drawn, so they can be clicked
     click_at: Option<Instant>,
     animate: bool,
     done: bool,
@@ -339,6 +341,7 @@ impl App {
             scroll: 0,
             rows: 10,
             back: Vec::new(),
+            fwd: Vec::new(),
             chords,
             pending: String::new(),
             pending_at: Instant::now(),
@@ -372,6 +375,7 @@ impl App {
             outro: None,
             outro_skipped: false,
             body_top: 0,
+            head_at: Rect::default(),
             click_at: None,
             animate: true,
             done: false,
@@ -546,6 +550,7 @@ impl App {
         };
         if remember && dir != self.dir {
             self.back.push(std::mem::replace(&mut self.dir, dir.clone()));
+            self.fwd.clear(); // a new way forward forgets the old one, like a browser
         }
         self.dir = dir.clone();
         self.sel = select.and_then(|n| entries.iter().position(|e| e.name == n)).unwrap_or(0);
@@ -556,6 +561,36 @@ impl App {
         self.widths = None;
         self.git_rx = Some(git_status(dir.clone()));
         jump::record(&dir);
+    }
+
+    /// Back to where you were (backspace, or the mouse's back button). The cursor lands on the
+    /// folder you came out of when it is in there.
+    fn go_back(&mut self) {
+        let Some(prev) = self.back.pop() else { return };
+        let here = self.dir.clone();
+        self.go(prev, None, false);
+        if self.dir != here {
+            self.sel_child(&here);
+            self.fwd.push(here);
+        }
+    }
+
+    /// Undoes a go_back (the mouse's forward button).
+    fn go_forward(&mut self) {
+        let Some(next) = self.fwd.pop() else { return };
+        let here = self.dir.clone();
+        self.go(next, None, false);
+        if self.dir != here {
+            self.sel_child(&here);
+            self.back.push(here);
+        }
+    }
+
+    /// Puts the cursor on `p` if it is in this folder.
+    fn sel_child(&mut self, p: &Path) {
+        if let Some(i) = self.entries.iter().position(|e| e.path == p) {
+            self.sel = i;
+        }
     }
 
     fn step(&mut self, by: isize) {
@@ -751,11 +786,7 @@ impl App {
                         self.go(parent, name, true);
                     }
                 }
-                (_, key!(backspace)) => {
-                    if let Some(prev) = self.back.pop() {
-                        self.go(prev, None, false);
-                    }
-                }
+                (_, key!(backspace)) => self.go_back(),
                 (_, key!(esc)) => {
                     if !self.pending.is_empty() {
                         self.pending.clear();
@@ -830,7 +861,8 @@ impl App {
         }
     }
 
-    /// Click picks a row, a second click on it within 400 ms opens it, the wheel moves.
+    /// Click picks a row, a second click on it within 400 ms opens it, the wheel moves. A click
+    /// on a breadcrumb goes up to that folder, and the side buttons go back and forward.
     fn mouse(&mut self, m: MouseEvent) {
         if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
             self.intro = None;
@@ -842,6 +874,30 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::ScrollDown => self.step(3),
+            MouseEventKind::Down(MouseButton::Back) => self.go_back(),
+            MouseEventKind::Down(MouseButton::Forward) => self.go_forward(),
+            MouseEventKind::Down(MouseButton::Left) if m.row == self.head_at.y => {
+                // a breadcrumb: go up to that folder, with the cursor on the way back down
+                let x = m.column.saturating_sub(self.head_at.x) as usize;
+                if m.column >= self.head_at.x + self.head_at.width {
+                    return;
+                }
+                // the spans are the logo (CRUMB_LEAD of them), then crumb, separator, crumb, ...
+                let parts = self.crumb_parts();
+                let mut at = 0;
+                for (s, span) in self.crumbs().spans.iter().enumerate() {
+                    let w = span.width();
+                    let crumb = s.checked_sub(CRUMB_LEAD).filter(|k| k % 2 == 0).map(|k| k / 2);
+                    if (at..at + w).contains(&x) {
+                        if let Some(i) = crumb.filter(|&i| i + 1 < parts.len()) {
+                            let child = parts[i + 1].1.file_name().map(|n| n.to_string_lossy().into_owned());
+                            self.go(parts[i].1.clone(), child, true);
+                        }
+                        return;
+                    }
+                    at += w;
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some(row) = m.row.checked_sub(self.body_top).map(usize::from).filter(|&r| r < self.rows) else { return };
                 let i = self.scroll + row;
@@ -1247,7 +1303,8 @@ impl App {
             }
         }
         let rw = right.width() as u16 + 1;
-        f.render_widget(Paragraph::new(left), Rect { width: head.width.saturating_sub(rw + 1), ..head });
+        self.head_at = Rect { width: head.width.saturating_sub(rw + 1), ..head };
+        f.render_widget(Paragraph::new(left), self.head_at);
         f.render_widget(Paragraph::new(right), Rect { x: head.x + head.width.saturating_sub(rw), width: rw.min(head.width), ..head });
         f.render_widget(Paragraph::new(lines), body);
         f.render_widget(Paragraph::new("─".repeat(rule.width as usize).fg(pal::FAINT)), rule);
@@ -1417,6 +1474,8 @@ impl App {
                     ("/", "jump to any folder"),
                     (":", "cd, or a shell command"),
                     ("mouse", "click, click again, wheel"),
+                    ("", "click a crumb to go up to it"),
+                    ("", "side buttons: back, forward"),
                     ("esc esc", "quit, shell stays put"),
                 ]
                 .iter()
@@ -1514,21 +1573,31 @@ impl App {
     }
 
     /// lealand, then the path as ~ › utils › lealand with the folder you're in brightest.
+    /// Each breadcrumb's name and the folder it stands for: ~ or / first, then each folder down.
+    fn crumb_parts(&self) -> Vec<(String, PathBuf)> {
+        let path = tilde(&self.dir);
+        let (mut at, mut parts) = match path.strip_prefix('~') {
+            Some(_) => (jump::home(), vec![("~".to_string(), jump::home())]),
+            None => (PathBuf::from("/"), vec![("/".to_string(), PathBuf::from("/"))]),
+        };
+        for p in path.trim_start_matches('~').split('/').filter(|p| !p.is_empty()) {
+            at.push(p);
+            parts.push((p.to_string(), at.clone()));
+        }
+        parts
+    }
+
     fn crumbs(&self) -> Line<'static> {
         let mut spans = vec![
             Span::styled("   \u{f06c} ", Style::new().fg(pal::DIR)),
             Span::styled("lealand", Style::new().fg(pal::DIR).add_modifier(Modifier::ITALIC)),
             Span::raw("   "),
         ];
-        let path = tilde(&self.dir);
-        let mut parts: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(String::from).collect();
-        if path.starts_with('/') {
-            parts.insert(0, "/".into());
-        }
+        let parts = self.crumb_parts();
         let last = parts.len().saturating_sub(1);
-        for (i, p) in parts.into_iter().enumerate() {
+        for (i, (p, _)) in parts.into_iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" › ", Style::new().fg(pal::FAINT)));
+                spans.push(Span::styled(CRUMB_SEP, Style::new().fg(pal::FAINT)));
             }
             spans.push(if i == last { Span::styled(p, Style::new().fg(pal::TEXT).bold()) } else { Span::styled(p, Style::new().fg(pal::DIM)) });
         }
@@ -1717,6 +1786,9 @@ const CHROME: u16 = 5;
 /// Columns around the name in a row: margin, marker, gap, icon, 2, then 4 before the size (9),
 /// 4 before the date (9), 3 before git (1) and 2 before the flags.
 const ROW_FIXED: usize = 38;
+/// The breadcrumbs: spans before the first crumb (the logo), and what goes between crumbs.
+const CRUMB_LEAD: usize = 3;
+const CRUMB_SEP: &str = " › ";
 
 
 fn rgb(v: u32) -> Color {
