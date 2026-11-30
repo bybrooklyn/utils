@@ -877,8 +877,8 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Moved => self.hover = self.crumb_hit(&m),
-            MouseEventKind::ScrollUp => self.step(-3),
-            MouseEventKind::ScrollDown => self.step(3),
+            MouseEventKind::ScrollUp => self.step(-1),
+            MouseEventKind::ScrollDown => self.step(1),
             MouseEventKind::Down(MouseButton::X1) => self.go_back(),
             MouseEventKind::Down(MouseButton::X2) => self.go_forward(),
             MouseEventKind::Down(MouseButton::Left) if m.row == self.head_at.y => {
