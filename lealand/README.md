@@ -15,13 +15,13 @@ The listing is only as wide as its longest name. The last column is empty unless
 
 ## Keys
 
-- **← →** go up a folder, or open the folder or file. Enter also opens. ← stops at `~` unless you started outside it. → on a program or script runs it here and waits for a key after, so you can read what it printed.
+- **← →** go up a folder, or open the folder or file. Enter also opens. ← stops at `~` unless you started outside it. → on a program or script runs it on a screen of its own and waits for a key after, so you can read what it printed; then that screen goes away and nothing is left above the listing.
 - **Enter** (or →) on markdown, a text or code file, or a picture opens it in the viewer, which takes the whole terminal and gives it back when you close it. Markdown is laid out the way GitHub shows it, code is coloured by bat, and pictures are drawn for real in Ghostty (kitty and WezTerm too). ↑ ↓, space, pgup pgdn, home and end scroll; in a picture, n or → and p step through the folder's other pictures, and so does the wheel. o opens the file in its app instead, and esc, q or ← goes back. Other files, and pictures in terminals that can't draw them, open in their app as before.
 - **↑ ↓** move one, **ctrl ↑ ↓** move five. **pgup pgdn home end** do what they say.
 - **backspace** goes back to the folder you were in before.
 - **/** jumps to any folder. Type part of its name and press tab.
 - **a folder's name**, typed out in full, goes into it. `src` in a project goes into `src`. Chords come first: if a chord starts with the same letters, the chord runs.
-- **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder and ll comes back after. ↑ ↓ bring back earlier commands.
+- **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder on a screen of its own, and a key after it brings ll back with that screen gone. ↑ ↓ bring back earlier commands.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
   Right-click a row for a menu: view, open (in its app), open with…, rename, copy path (with

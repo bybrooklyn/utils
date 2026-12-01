@@ -296,6 +296,9 @@ fn run(app: &mut App) -> io::Result<()> {
         }
         if let Some(mut cmd) = app.tty_cmd.take() {
             erase(&mut term, app.full)?;
+            // it runs on the alternate screen, so its output goes away with it and the screen comes
+            // back as it was, instead of leaving logs above the listing
+            execute!(io::stdout(), EnterAlternateScreen, terminal::Clear(ClearType::All), cursor::MoveTo(0, 0))?;
             execute!(io::stdout(), DisableMouseCapture)?;
             terminal::disable_raw_mode()?;
             execute!(io::stdout(), cursor::Show)?;
@@ -312,9 +315,8 @@ fn run(app: &mut App) -> io::Result<()> {
                     print!("\r\n\x1b[38;2;134;148;130m  exited with {code}  ·  any key goes back to lealand\x1b[0m");
                     io::stdout().flush()?;
                     while !matches!(event::read()?, Event::Key(k) if k.kind == KeyEventKind::Press) {}
-                    print!("\r\n");
                 }
-            execute!(io::stdout(), EnableMouseCapture)?;
+            execute!(io::stdout(), LeaveAlternateScreen, EnableMouseCapture)?;
             term = if app.full {
                 execute!(io::stdout(), EnterAlternateScreen)?;
                 Terminal::new(CrosstermBackend::new(io::stdout()))?
@@ -934,6 +936,7 @@ impl App {
                 let mut c = Command::new("sh");
                 c.arg("-c").arg(line).current_dir(&self.dir).env("PWD", &self.dir);
                 self.tty_cmd = Some(c);
+                self.tty_wait = true; // it runs on its own screen, so wait while its output is read
             }
         }
     }
