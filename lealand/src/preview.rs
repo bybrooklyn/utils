@@ -27,6 +27,21 @@ pub fn text(path: &Path, n: usize, width: u16) -> Option<Vec<Line<'static>>> {
     Some(ansi(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// A whole file coloured by bat for the viewer, wrapped to `width`.
+pub fn text_all(path: &Path, width: u16) -> Option<Vec<Line<'static>>> {
+    let out = Command::new("bat")
+        .args(["--color=always", "--style=numbers", "--paging=never", "--wrap=character"])
+        .arg(format!("--terminal-width={width}"))
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(ansi(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// A code block coloured by bat for its language; None when bat doesn't know it.
 pub fn highlight(code: &str, lang: &str) -> Option<Vec<Line<'static>>> {
     if lang.is_empty() {

@@ -85,6 +85,7 @@ enum Mode {
     Name { text: String, then: Option<String> },
     Cmd { text: String, back: usize },
     Confirm(PathBuf),
+    View { path: PathBuf, scroll: usize }, // reading a file, or looking at a picture, fullscreen
 }
 
 struct App {
@@ -110,7 +111,11 @@ struct App {
     preview: Option<(PathBuf, Vec<Line<'static>>)>,
     image: Option<(PathBuf, Vec<u8>, u32, u32)>,
     image_area: Rect,
-    shown_image: Option<PathBuf>,
+    shown_image: Option<(PathBuf, Rect)>,
+    view_from_inline: bool, // the viewer took over from the inline view, so closing it goes back
+    view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
+    view_rows: usize,
+    view_area: Rect, // where the viewer draws a picture
     sizes: HashMap<PathBuf, Option<u64>>,
     sizes_rx: mpsc::Receiver<(PathBuf, u64)>,
     sizes_tx: mpsc::Sender<(PathBuf, u64)>,
@@ -359,6 +364,10 @@ impl App {
             image: None,
             image_area: Rect::default(),
             shown_image: None,
+            view_from_inline: false,
+            view_lines: None,
+            view_rows: 1,
+            view_area: Rect::default(),
             sizes: HashMap::new(),
             sizes_rx,
             sizes_tx,
@@ -408,11 +417,11 @@ impl App {
         }
         let want = match &self.mode {
             Mode::Browse | Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.entries.len().max(1),
-            Mode::Help => 999, // as tall as the terminal
+            Mode::Help | Mode::View { .. } => 999, // as tall as the terminal
             Mode::Jump { .. } => self.entries.len().max(8),
             Mode::Pick { apps, handles, filter, more, .. } => pick_rows(apps, *handles, filter, *more).len().clamp(3, 16),
         };
-        let cap = if matches!(self.mode, Mode::Help) { terminal::size().map_or(24, |s| s.1) } else { self.max_height() };
+        let cap = if matches!(self.mode, Mode::Help | Mode::View { .. }) { terminal::size().map_or(24, |s| s.1) } else { self.max_height() };
         (want as u16 + CHROME).min(cap)
     }
 
@@ -447,10 +456,15 @@ impl App {
         None
     }
 
-    /// Puts the selected picture over the preview pane, or takes the old one away.
+    /// Puts the picture in the viewer, or the selected one over the preview pane, or takes the
+    /// old one away.
     fn place_image(&mut self) -> io::Result<()> {
-        let want = match (&self.image, self.selected()) {
-            (Some((p, ..)), Some(e)) if self.full && *p == e.path && preview::can_draw_images() => Some(p.clone()),
+        let selected = self.selected().map(|e| e.path.clone());
+        let want = match (&self.mode, &self.image) {
+            _ if !preview::can_draw_images() => None,
+            (Mode::View { path, .. }, Some((p, ..))) if p == path => Some((p.clone(), self.view_area)),
+            (Mode::View { .. }, _) => None,
+            (_, Some((p, ..))) if self.full && selected.as_ref() == Some(p) => Some((p.clone(), self.image_area)),
             _ => None,
         };
         if want == self.shown_image {
@@ -458,8 +472,8 @@ impl App {
         }
         let mut out = io::stdout();
         out.write_all(preview::CLEAR.as_bytes())?;
-        if let (Some(_), Some((_, png, w, h))) = (&want, &self.image) {
-            let a = self.image_area;
+        if let (Some((_, a)), Some((_, png, w, h))) = (&want, &self.image) {
+            let a = *a;
             let ws = terminal::window_size().ok();
             let (cw, ch) = ws.filter(|s| s.width > 0 && s.columns > 0).map_or((10.0, 20.0), |s| {
                 (s.width as f64 / s.columns as f64, s.height as f64 / s.rows as f64)
@@ -468,7 +482,9 @@ impl App {
             let scale = (a.width as f64 * cw / *w as f64).min(a.height as f64 * ch / *h as f64).min(1.0); // never blown up past its own size
             let cols = ((*w as f64 * scale / cw).round() as u16).clamp(1, a.width.max(1));
             let rows = ((*h as f64 * scale / ch).round() as u16).clamp(1, a.height.max(1));
-            execute!(out, cursor::MoveTo(a.x, a.y))?;
+            // the viewer centres it; the preview pane keeps it top left, under the title
+            let (x, y) = if matches!(self.mode, Mode::View { .. }) { (a.x + (a.width - cols) / 2, a.y + (a.height - rows) / 2) } else { (a.x, a.y) };
+            execute!(out, cursor::MoveTo(x, y))?;
             out.write_all(preview::kitty(png, cols, rows).as_bytes())?;
         }
         out.flush()?;
@@ -615,6 +631,25 @@ impl App {
             _ => None,
         };
         match &mut self.mode {
+            Mode::View { path, .. } => {
+                let (pic, p, page) = (preview::is_image(path), path.clone(), self.view_rows.saturating_sub(1).max(1) as isize);
+                match (ch, combo) {
+                    (Some('q'), _) | (_, key!(esc) | key!(left) | key!(backspace)) => self.close_view(),
+                    (Some('o'), _) => {
+                        self.close_view();
+                        self.open(p, false);
+                    }
+                    (Some('n'), _) | (_, key!(right)) if pic => self.view_step(true),
+                    (Some('p'), _) if pic => self.view_step(false),
+                    (_, key!(down)) => self.view_scroll(1),
+                    (_, key!(up)) => self.view_scroll(-1),
+                    (Some(' '), _) | (_, key!(pagedown)) => self.view_scroll(page),
+                    (_, key!(pageup)) => self.view_scroll(-page),
+                    (_, key!(home)) => self.view_scroll(isize::MIN),
+                    (_, key!(end)) => self.view_scroll(isize::MAX),
+                    _ => {}
+                }
+            }
             Mode::Help => match combo {
                 key!(down) => self.help_scroll += 1,
                 key!(up) => self.help_scroll = self.help_scroll.saturating_sub(1),
@@ -841,7 +876,42 @@ impl App {
         }
     }
 
-    /// Opens what the cursor is on: into a folder, or a file with its app.
+    /// Reads a file or shows a picture fullscreen. From the inline view it takes the whole
+    /// terminal, and gives it back when it closes.
+    fn view(&mut self, path: PathBuf) {
+        if !self.full {
+            self.toggle_full = true;
+            self.view_from_inline = true;
+        }
+        self.view_lines = None;
+        self.mode = Mode::View { path, scroll: 0 };
+    }
+
+    fn close_view(&mut self) {
+        self.mode = Mode::Browse;
+        self.view_lines = None;
+        if std::mem::take(&mut self.view_from_inline) {
+            self.toggle_full = true;
+        }
+    }
+
+    /// The next or previous picture in the folder, with the listing's cursor following along.
+    fn view_step(&mut self, forward: bool) {
+        let pics: Vec<bool> = self.entries.iter().map(|e| !e.dir && preview::is_image(&e.path)).collect();
+        if let Some(i) = neighbour(&pics, self.sel, forward) {
+            self.sel = i;
+            self.mode = Mode::View { path: self.entries[i].path.clone(), scroll: 0 };
+        }
+    }
+
+    fn view_scroll(&mut self, by: isize) {
+        if let Mode::View { scroll, .. } = &mut self.mode {
+            *scroll = scroll.saturating_add_signed(by); // the draw clamps it to the end
+        }
+    }
+
+    /// Opens what the cursor is on: into a folder, a picture or something readable in the
+    /// viewer, or a file with its app.
     fn enter(&mut self) {
         match self.selected() {
             Some(e) if e.dir => self.go(e.path.clone(), None, true),
@@ -859,6 +929,7 @@ impl App {
                 self.tty_cmd = Some(c);
                 self.tty_wait = true;
             }
+            Some(e) if viewable(&e.path, e.size) => self.view(e.path.clone()),
             Some(e) => self.open(e.path.clone(), false),
             None => {}
         }
@@ -870,6 +941,18 @@ impl App {
         if !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
             self.intro = None;
             self.cascade = None;
+        }
+        if let Mode::View { path, .. } = &self.mode {
+            let pic = preview::is_image(path);
+            match m.kind {
+                MouseEventKind::ScrollDown if pic => self.view_step(true),
+                MouseEventKind::ScrollUp if pic => self.view_step(false),
+                MouseEventKind::ScrollDown => self.view_scroll(1),
+                MouseEventKind::ScrollUp => self.view_scroll(-1),
+                MouseEventKind::Down(MouseButton::X1) => self.close_view(),
+                _ => {}
+            }
+            return;
         }
         if !matches!(self.mode, Mode::Browse) {
             self.hover = None;
@@ -1163,10 +1246,72 @@ impl App {
         if let Some(t) = self.intro {
             return self.draw_intro(f, t.elapsed().as_millis());
         }
+        if matches!(self.mode, Mode::View { .. }) {
+            return self.draw_view(f);
+        }
         self.draw_main(f);
         if let Some(t) = self.outro {
             fold(f, t.elapsed().as_millis());
         }
+    }
+
+    /// The viewer: the file's name on top, then the text (centred, at most 100 wide so lines stay
+    /// readable) or the picture, and the keys along the bottom.
+    fn draw_view(&mut self, f: &mut Frame) {
+        let Mode::View { path, scroll } = &self.mode else { return };
+        let (path, mut scroll) = (path.clone(), *scroll);
+        let area = f.area();
+        let head = Rect { y: area.y + 1, height: 1, ..area };
+        let rule = Rect { x: area.x + 2, y: area.y + 2, width: area.width.saturating_sub(4), height: 1 };
+        let body = Rect { x: area.x + 2, y: area.y + 3, width: area.width.saturating_sub(4), height: area.height.saturating_sub(CHROME) };
+        let foot = Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area };
+        let rows = (body.height as usize).max(1);
+        self.view_rows = rows;
+        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let size = human(fs::metadata(&path).map_or(0, |m| m.len()));
+        let (info, keys) = if preview::is_image(&path) {
+            self.view_area = body;
+            if self.image.as_ref().is_none_or(|i| i.0 != path) {
+                self.image = preview::png(&path).map(|(png, w, h)| (path.clone(), png, w, h));
+            }
+            let pics: Vec<&Entry> = self.entries.iter().filter(|e| !e.dir && preview::is_image(&e.path)).collect();
+            let at = pics.iter().position(|e| e.path == path).map_or(String::new(), |i| format!("  ·  {} / {}", i + 1, pics.len()));
+            let info = match &self.image {
+                Some((_, _, w, h)) => format!("{w} × {h}  ·  {size}{at} "),
+                None => {
+                    f.render_widget(Paragraph::new("ImageMagick couldn't read this picture".fg(pal::DIM)), body);
+                    format!("{size}{at} ")
+                }
+            };
+            (info, "→ n next  ·  p previous  ·  o opens it in an app  ·  esc back")
+        } else {
+            let w = body.width.min(100);
+            let text = Rect { x: body.x + (body.width - w) / 2, width: w, ..body };
+            if self.view_lines.as_ref().is_none_or(|(p, lw, _)| *p != path || *lw != w) {
+                self.view_lines = Some((path.clone(), w, doc_lines(&path, w)));
+            }
+            let lines = self.view_lines.as_ref().map_or(&[][..], |(_, _, l)| &l[..]);
+            let len = lines.len();
+            scroll = scroll.min(len.saturating_sub(rows));
+            f.render_widget(Paragraph::new(lines[scroll..(scroll + rows).min(len)].to_vec()), text);
+            let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} lines") };
+            (format!("{at}  ·  {size} "), "↑ ↓ scroll  ·  space or pgdn a page  ·  o opens it in an app  ·  esc back")
+        };
+        if let Mode::View { scroll: s, .. } = &mut self.mode {
+            *s = scroll;
+        }
+        let left = Line::from(vec![
+            Span::styled(CRUMB_LOGO[0], Style::new().fg(pal::DIR)),
+            Span::styled(CRUMB_LOGO[1], Style::new().fg(pal::DIR).add_modifier(Modifier::ITALIC)),
+            Span::raw(CRUMB_LOGO[2]),
+            Span::styled(name, Style::new().fg(pal::TEXT).bold()),
+        ]);
+        let right = Line::from(info.fg(pal::DIM));
+        let rw = right.width() as u16 + 1;
+        f.render_widget(Paragraph::new(left), Rect { width: head.width.saturating_sub(rw + 1), ..head });
+        f.render_widget(Paragraph::new(right), Rect { x: head.x + head.width.saturating_sub(rw), width: rw.min(head.width), ..head });
+        f.render_widget(Paragraph::new("─".repeat(rule.width as usize).fg(pal::FAINT)), rule);
+        f.render_widget(Paragraph::new(Line::from(format!("    {keys}").fg(pal::FAINT))), foot);
     }
 
     fn draw_main(&mut self, f: &mut Frame) {
@@ -1194,7 +1339,7 @@ impl App {
         let left: Line;
         let rows = body.height as usize;
         match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => {
+            Mode::Browse | Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::View { .. } => {
                 (left, right) = self.head();
                 if self.sel < self.scroll {
                     self.scroll = self.sel;
@@ -1464,6 +1609,9 @@ impl App {
                     ("backspace", "back to the last folder"),
                     ("/", "jump to any folder"),
                     (":", "cd, or a shell command"),
+                    ("enter", "read it, or see the picture"),
+                    ("", "↑ ↓ space scroll, n p pictures"),
+                    ("", "o opens it in its app, esc back"),
                     ("mouse", "click, click again, wheel"),
                     ("", "click a crumb to go up to it"),
                     ("", "side buttons: back, forward"),
@@ -1691,7 +1839,7 @@ impl App {
                     .collect(),
                 Err(e) => vec![Line::from(format!(" {}", e.kind()).fg(pal::RED))],
             }
-        } else if path.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "md" | "markdown" | "mdx")) {
+        } else if is_markdown(&path) {
             let text = fs::read(&path).map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned()).unwrap_or_default();
             markdown::render(&text, width.saturating_sub(1) as usize).into_iter().take(n).map(|l| {
                 let mut spans = vec![Span::raw(" ")];
@@ -2148,6 +2296,57 @@ fn pop_live(stack: &mut Vec<PathBuf>, here: &Path) -> Option<PathBuf> {
     None
 }
 
+fn is_markdown(p: &Path) -> bool {
+    p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+/// Biggest file the viewer reads; bigger text goes to its app.
+const VIEW_MAX: u64 = 4 << 20;
+
+/// Whether the viewer can show this file: markdown, a picture this terminal can draw, or text.
+fn viewable(p: &Path, size: u64) -> bool {
+    if preview::is_image(p) {
+        return preview::can_draw_images();
+    }
+    if size > VIEW_MAX {
+        return false;
+    }
+    is_markdown(p) || {
+        let mut buf = vec![0; 8192];
+        let got = File::open(p).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+        !buf[..got].contains(&0) // empty files count as text
+    }
+}
+
+/// The next (or previous) index after `from` whose flag is set.
+fn neighbour(flags: &[bool], from: usize, forward: bool) -> Option<usize> {
+    if forward {
+        (from + 1..flags.len()).find(|&i| flags[i])
+    } else {
+        (0..from.min(flags.len())).rev().find(|&i| flags[i])
+    }
+}
+
+/// A file laid out for the viewer, `width` wide: markdown the GitHub way, code coloured by bat,
+/// or plain numbered lines.
+fn doc_lines(p: &Path, width: u16) -> Vec<Line<'static>> {
+    let read = || fs::read(p).map(|b| String::from_utf8_lossy(&b[..b.len().min(VIEW_MAX as usize)]).into_owned());
+    if is_markdown(p) {
+        return markdown::render(&read().unwrap_or_default(), width as usize);
+    }
+    if let Some(lines) = preview::text_all(p, width) {
+        return lines;
+    }
+    match read() {
+        Ok(text) => text
+            .lines()
+            .enumerate()
+            .map(|(i, l)| Line::from(vec![format!("{:>4} ", i + 1).fg(pal::FAINT), l.replace('\t', "    ").fg(pal::TEXT)]))
+            .collect(),
+        Err(e) => vec![Line::from(format!("can't read it: {}", e.kind()).fg(pal::RED))],
+    }
+}
+
 fn tilde(p: &Path) -> String {
     let home = jump::home();
     match p.strip_prefix(&home) {
@@ -2264,6 +2463,37 @@ mod tests {
             }
             assert_eq!(crumb_at(&parts, x + 5), None);
         }
+    }
+
+    #[test]
+    fn picture_stepping() {
+        let pics = [true, false, true, false, false, true];
+        assert_eq!(neighbour(&pics, 0, true), Some(2));
+        assert_eq!(neighbour(&pics, 2, true), Some(5));
+        assert_eq!(neighbour(&pics, 5, true), None);
+        assert_eq!(neighbour(&pics, 5, false), Some(2));
+        assert_eq!(neighbour(&pics, 0, false), None);
+        assert_eq!(neighbour(&pics, 99, false), Some(5)); // a cursor past the end still finds one
+        assert_eq!(neighbour(&[], 0, true), None);
+    }
+
+    #[test]
+    fn what_the_viewer_opens() {
+        let root = env::temp_dir().join(format!("lealand-view-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (md, txt, bin, empty) = (root.join("a.MD"), root.join("b.conf"), root.join("c.bin"), root.join("d"));
+        fs::write(&md, "# hi").unwrap();
+        fs::write(&txt, "x = 1\n").unwrap();
+        fs::write(&bin, [0x7f, b'E', b'L', b'F', 0, 1, 2]).unwrap();
+        fs::write(&empty, "").unwrap();
+        assert!(is_markdown(&md));
+        assert!(viewable(&md, 4));
+        assert!(viewable(&txt, 6));
+        assert!(viewable(&empty, 0));
+        assert!(!viewable(&bin, 7));
+        assert!(!viewable(&txt, VIEW_MAX + 1)); // too big to read here
+        assert_eq!(doc_lines(&md, 40).len(), 2); // the heading and the rule under it
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
