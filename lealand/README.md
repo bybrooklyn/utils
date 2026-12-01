@@ -24,6 +24,9 @@ The listing is only as wide as its longest name. The last column is empty unless
 - **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder and ll comes back after. ↑ ↓ bring back earlier commands.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
+  Right-click a row for a menu: view, open (in its app), open with…, rename, copy path (with
+  wl-copy) and trash. Each has a letter, or use ↑ ↓ and Enter, or click it; esc closes it.
+  Rename edits the name in the top line, like `mk`, and won't overwrite something already there.
   Click a breadcrumb in the header to go up to that folder. The back and forward side buttons
   step through where you've been, like a browser, skipping folders deleted since. (lealand
   carries a small patch to crossterm in `vendor/crossterm` for these, since upstream drops the

@@ -86,6 +86,33 @@ enum Mode {
     Cmd { text: String, back: usize },
     Confirm(PathBuf),
     View { path: PathBuf, scroll: usize }, // reading a file, or looking at a picture, fullscreen
+    Menu { items: Vec<Item>, sel: usize, at: (u16, u16) }, // right-click menu; `at` is from the view's top left
+    Rename { from: PathBuf, text: String },
+}
+
+/// What the right-click menu offers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Item {
+    View,
+    Open,
+    OpenWith,
+    Rename,
+    CopyPath,
+    Trash,
+}
+
+impl Item {
+    /// The key that picks it, and its name.
+    fn label(self) -> (char, &'static str) {
+        match self {
+            Item::View => ('v', "view"),
+            Item::Open => ('o', "open"),
+            Item::OpenWith => ('w', "open with…"),
+            Item::Rename => ('r', "rename"),
+            Item::CopyPath => ('c', "copy path"),
+            Item::Trash => ('t', "trash"),
+        }
+    }
 }
 
 struct App {
@@ -116,6 +143,7 @@ struct App {
     view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
     view_rows: usize,
     view_area: Rect, // where the viewer draws a picture
+    menu_area: Rect, // where the right-click menu was drawn, for the mouse
     sizes: HashMap<PathBuf, Option<u64>>,
     sizes_rx: mpsc::Receiver<(PathBuf, u64)>,
     sizes_tx: mpsc::Sender<(PathBuf, u64)>,
@@ -368,6 +396,7 @@ impl App {
             view_lines: None,
             view_rows: 1,
             view_area: Rect::default(),
+            menu_area: Rect::default(),
             sizes: HashMap::new(),
             sizes_rx,
             sizes_tx,
@@ -416,7 +445,9 @@ impl App {
             return self.intro_height();
         }
         let want = match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.entries.len().max(1),
+            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.entries.len().max(1),
+            // only as much taller as the menu needs, so the listing doesn't jump about
+            Mode::Menu { items, .. } => self.entries.len().max((items.len() + 2).saturating_sub(CHROME as usize)),
             Mode::Help | Mode::View { .. } => 999, // as tall as the terminal
             Mode::Jump { .. } => self.entries.len().max(8),
             Mode::Pick { apps, handles, filter, more, .. } => pick_rows(apps, *handles, filter, *more).len().clamp(3, 16),
@@ -695,6 +726,37 @@ impl App {
                 (_, key!(esc)) => self.mode = Mode::Browse,
                 _ => {}
             },
+            Mode::Menu { items, sel, .. } => {
+                let n = items.len();
+                match (ch, combo) {
+                    (_, key!(up)) => *sel = (*sel + n - 1) % n,
+                    (_, key!(down)) => *sel = (*sel + 1) % n,
+                    (_, key!(enter) | key!(right)) => {
+                        let it = items[*sel];
+                        self.menu_run(it);
+                    }
+                    (Some(c), _) => {
+                        if let Some(it) = items.iter().copied().find(|it| it.label().0 == c) {
+                            self.menu_run(it);
+                        }
+                    }
+                    (_, key!(esc) | key!(left)) => self.mode = Mode::Browse,
+                    _ => {}
+                }
+            }
+            Mode::Rename { from, text } => match (ch, combo) {
+                (Some(c), _) => text.push(c),
+                (_, key!(backspace)) => {
+                    text.pop();
+                }
+                (_, key!(enter)) => {
+                    let (from, to) = (from.clone(), text.trim().to_string());
+                    self.mode = Mode::Browse;
+                    self.rename(&from, &to);
+                }
+                (_, key!(esc)) => self.mode = Mode::Browse,
+                _ => {}
+            },
             Mode::Name { text, then } => match (ch, combo) {
                 (Some(c), _) => text.push(c),
                 (_, key!(backspace)) => {
@@ -876,6 +938,67 @@ impl App {
         }
     }
 
+    /// Opens the right-click menu for the selected row, `at` columns and rows from the view's
+    /// top left.
+    fn menu(&mut self, at: (u16, u16)) {
+        let Some(e) = self.selected() else { return };
+        let items = menu_items(e.dir, !e.dir && viewable(&e.path, e.size));
+        self.pending.clear();
+        self.mode = Mode::Menu { items, sel: 0, at };
+    }
+
+    fn menu_run(&mut self, it: Item) {
+        self.mode = Mode::Browse;
+        let Some(e) = self.selected() else { return };
+        let (path, dir) = (e.path.clone(), e.dir);
+        match it {
+            Item::View => self.view(path),
+            Item::Open if dir => self.go(path, None, true),
+            Item::Open => self.open(path, false),
+            Item::OpenWith => self.open(path, true),
+            Item::Rename => {
+                let text = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                self.mode = Mode::Rename { from: path, text };
+            }
+            Item::CopyPath => self.copy(&path),
+            Item::Trash => self.mode = Mode::Confirm(path),
+        }
+    }
+
+    /// Renames `from` to `to` in the same folder, with the cursor following it.
+    fn rename(&mut self, from: &Path, to: &str) {
+        let old = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if to.is_empty() || to == old {
+            return;
+        }
+        if to.contains('/') || to == "." || to == ".." {
+            return self.flash(format!("{to} isn't a name; rename only renames, it doesn't move"));
+        }
+        let dest = from.with_file_name(to);
+        if fs::symlink_metadata(&dest).is_ok() {
+            return self.flash(format!("there's already a {to} here"));
+        }
+        if let Err(e) = fs::rename(from, &dest) {
+            return self.flash(format!("couldn't rename it: {}", e.kind()));
+        }
+        let back = self.back.clone();
+        self.go(self.dir.clone(), Some(to.to_string()), false);
+        self.back = back;
+    }
+
+    /// Puts the full path on the clipboard.
+    fn copy(&mut self, path: &Path) {
+        let ok = Command::new("wl-copy")
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        self.flash(if ok { format!("copied {}", tilde(path)) } else { "couldn't copy it: wl-copy is missing or failed".into() });
+    }
+
     /// Reads a file or shows a picture fullscreen. From the inline view it takes the whole
     /// terminal, and gives it back when it closes.
     fn view(&mut self, path: PathBuf) {
@@ -954,6 +1077,27 @@ impl App {
             }
             return;
         }
+        if let Mode::Menu { items, sel, .. } = &mut self.mode {
+            let a = self.menu_area;
+            // the rows inside the border
+            let inside = m.column > a.x && m.column + 1 < a.x + a.width && m.row > a.y && m.row + 1 < a.y + a.height;
+            let row = usize::from(m.row.saturating_sub(a.y + 1));
+            match m.kind {
+                MouseEventKind::Moved if inside && row < items.len() => *sel = row,
+                MouseEventKind::Down(MouseButton::Left) if inside && row < items.len() => {
+                    let it = items[row];
+                    self.menu_run(it);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    // somewhere else: the menu moves there
+                    self.mode = Mode::Browse;
+                    self.mouse(m);
+                }
+                MouseEventKind::Down(_) if !inside => self.mode = Mode::Browse,
+                _ => {}
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Browse) {
             self.hover = None;
             return;
@@ -983,6 +1127,16 @@ impl App {
                 self.click_at = if again { None } else { Some(Instant::now()) };
                 if again {
                     self.enter();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let Some(row) = m.row.checked_sub(self.body_top).map(usize::from).filter(|&r| r < self.rows) else { return };
+                let i = self.scroll + row;
+                if i < self.entries.len() {
+                    self.sel = i;
+                    self.click_at = None;
+                    // from the view's top left, which sits three rows above the listing
+                    self.menu((m.column, m.row - self.body_top.saturating_sub(3)));
                 }
             }
             _ => {}
@@ -1250,6 +1404,7 @@ impl App {
             return self.draw_view(f);
         }
         self.draw_main(f);
+        self.draw_menu(f);
         if let Some(t) = self.outro {
             fold(f, t.elapsed().as_millis());
         }
@@ -1314,6 +1469,27 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(format!("    {keys}").fg(pal::FAINT))), foot);
     }
 
+    /// The right-click menu, over the listing next to where the click was.
+    fn draw_menu(&mut self, f: &mut Frame) {
+        let Mode::Menu { items, sel, at } = &self.mode else { return };
+        let area = f.area();
+        let w = items.iter().map(|i| i.label().1.width()).max().unwrap_or(0) as u16 + 8;
+        let r = menu_rect((area.x + at.0, area.y + at.1), w, items.len() as u16 + 2, area);
+        let lines: Vec<Line> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let (k, name) = it.label();
+                let l = Line::from(vec![format!(" {k}  ").fg(pal::AMBER), name.fg(if *it == Item::Trash { pal::RED } else { pal::TEXT })]);
+                if i == *sel { l.style(Style::new().bg(pal::SEL)) } else { l }
+            })
+            .collect();
+        let block = ratatui::widgets::Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(pal::FAINT));
+        f.render_widget(ratatui::widgets::Clear, r);
+        f.render_widget(Paragraph::new(lines).block(block), r);
+        self.menu_area = r;
+    }
+
     fn draw_main(&mut self, f: &mut Frame) {
         let area = f.area();
         let (main, side) = if self.full && area.width >= 70 {
@@ -1323,8 +1499,8 @@ impl App {
             // inline, the view is only as wide as its rows
             let want = match self.mode {
                 Mode::Browse if !self.pending.is_empty() => (self.row_width() + 2).max(self.chord_hints().width() + 2),
-                Mode::Browse => (self.row_width() + 2).max(58),
-                Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.row_width().max(72),
+                Mode::Browse | Mode::Menu { .. } => (self.row_width() + 2).max(58),
+                Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.row_width().max(72),
                 _ => area.width as usize,
             };
             (Rect { width: (want as u16).min(area.width), ..area }, None)
@@ -1339,7 +1515,7 @@ impl App {
         let left: Line;
         let rows = body.height as usize;
         match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::View { .. } => {
+            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::Menu { .. } | Mode::View { .. } => {
                 (left, right) = self.head();
                 if self.sel < self.scroll {
                     self.scroll = self.sel;
@@ -1474,6 +1650,10 @@ impl App {
 
     fn head(&self) -> (Line<'static>, Line<'static>) {
         match &self.mode {
+            Mode::Rename { text, .. } => (
+                Line::from(vec!["   rename to: ".fg(pal::AMBER), text.clone().bold(), "▏".into()]),
+                Line::from("enter renames it, esc keeps the name ".fg(pal::DIM)),
+            ),
             Mode::Name { text, then } => {
                 let after = then.as_ref().map_or("enter makes it".into(), |c| format!("enter makes it and runs {c}"));
                 (Line::from(vec!["   new folder: ".fg(pal::AMBER), text.clone().bold(), "▏".into()]), Line::from(format!("{after}, esc cancels ").fg(pal::DIM)))
@@ -1613,6 +1793,7 @@ impl App {
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "o opens it in its app, esc back"),
                     ("mouse", "click, click again, wheel"),
+                    ("", "right-click: a menu for that row"),
                     ("", "click a crumb to go up to it"),
                     ("", "side buttons: back, forward"),
                     ("esc esc", "quit, shell stays put"),
@@ -1689,6 +1870,7 @@ impl App {
             Mode::Jump { .. } => "tab or enter goes  ·  ↑ ↓ picks  ·  esc cancels".to_string(),
             Mode::Cmd { .. } => "cd somewhere, or any shell command here  ·  tab completes  ·  ↑ ↓ earlier ones  ·  esc".to_string(),
             Mode::Pick { .. } => "enter opens and remembers  ·  tab just this once  ·  del forgets  ·  esc".to_string(),
+            Mode::Menu { .. } => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
             Mode::Help => "↑ ↓ scroll  ·  any other key closes  ·  chords in ~/.config/lealand/lealand.csv, settings in lealand.toml".to_string(),
             _ if !self.pending.is_empty() => return self.chord_hints(),
             _ => {
@@ -2318,6 +2500,25 @@ fn viewable(p: &Path, size: u64) -> bool {
     }
 }
 
+/// What the right-click menu offers for a folder, or a file (with View when the viewer can show it).
+fn menu_items(dir: bool, viewable: bool) -> Vec<Item> {
+    match (dir, viewable) {
+        (true, _) => vec![Item::Open, Item::Rename, Item::CopyPath, Item::Trash],
+        (false, true) => vec![Item::View, Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
+        (false, false) => vec![Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
+    }
+}
+
+/// Where a `w` by `h` menu goes for a click at `at`: just below and right of it, or above it
+/// when there's no room below, and always inside `area`.
+fn menu_rect(at: (u16, u16), w: u16, h: u16, area: Rect) -> Rect {
+    let (w, h) = (w.min(area.width), h.min(area.height));
+    let x = at.0.min(area.x + area.width - w);
+    let below = at.1 + 1;
+    let y = if below + h <= area.y + area.height { below } else { at.1.saturating_sub(h).max(area.y) };
+    Rect { x, y, width: w, height: h }
+}
+
 /// The next (or previous) index after `from` whose flag is set.
 fn neighbour(flags: &[bool], from: usize, forward: bool) -> Option<usize> {
     if forward {
@@ -2494,6 +2695,30 @@ mod tests {
         assert!(!viewable(&txt, VIEW_MAX + 1)); // too big to read here
         assert_eq!(doc_lines(&md, 40).len(), 2); // the heading and the rule under it
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn menu_offers_the_right_things() {
+        assert_eq!(menu_items(true, false), [Item::Open, Item::Rename, Item::CopyPath, Item::Trash]);
+        assert_eq!(menu_items(false, true)[0], Item::View);
+        assert!(!menu_items(false, false).contains(&Item::View));
+        // every item's key is different, so a letter always means one thing
+        let keys: Vec<char> = menu_items(false, true).iter().map(|i| i.label().0).collect();
+        assert!(keys.iter().all(|k| keys.iter().filter(|o| *o == k).count() == 1));
+    }
+
+    #[test]
+    fn menu_stays_on_screen() {
+        let area = Rect { x: 0, y: 10, width: 80, height: 12 };
+        // room below: just under the click
+        assert_eq!(menu_rect((5, 11), 20, 8, area), Rect { x: 5, y: 12, width: 20, height: 8 });
+        // near the bottom: above the click instead
+        assert_eq!(menu_rect((5, 20), 20, 8, area), Rect { x: 5, y: 12, width: 20, height: 8 });
+        // near the right edge: pulled left
+        assert_eq!(menu_rect((75, 11), 20, 8, area).x, 60);
+        // taller than the view: squeezed into it
+        let r = menu_rect((5, 15), 20, 30, area);
+        assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
     }
 
     #[test]
