@@ -14,13 +14,33 @@ const CODE_BG: Color = Color::Rgb(0x1f, 0x26, 0x21);
 const INLINE_BG: Color = Color::Rgb(0x2a, 0x33, 0x2c);
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_with_images(text, width, &mut |_, _| None).0
+}
+
+/// Asked a picture's size in cells, given its link and the columns there are; None to skip it.
+pub type Sizer<'a> = dyn FnMut(&str, usize) -> Option<(u16, u16)> + 'a;
+
+/// A picture the page has room for: it goes at `line`, `col` cells in, `cols` by `rows` cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub line: usize,
+    pub col: u16,
+    pub url: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Like `render`, but a paragraph that is only pictures gets room for them: `size` is asked
+/// each picture's size in cells (given how many columns there are), and None leaves it as its
+/// alt text.
+pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> (Vec<Line<'static>>, Vec<Placed>) {
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_FOOTNOTES;
-    let mut r = R { width: width.max(20), ..R::default() };
+    let mut r = R { width: width.max(20), size: Some(size), ..R::default() };
     for ev in Parser::new_ext(text, opts) {
         r.event(ev);
     }
@@ -28,11 +48,16 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     while r.out.last().is_some_and(|l| l.width() == 0) {
         r.out.pop();
     }
-    r.out
+    (r.out, r.placed)
 }
 
 #[derive(Default)]
-struct R {
+struct R<'a> {
+    size: Option<&'a mut Sizer<'a>>,
+    placed: Vec<Placed>,
+    para_images: Vec<String>, // the pictures in this paragraph
+    para_text: bool,          // and whether it has words besides them
+    in_image: usize,
     out: Vec<Line<'static>>,
     width: usize,
     inline: Vec<Span<'static>>,
@@ -47,7 +72,7 @@ struct R {
     link: bool,
 }
 
-impl R {
+impl R<'_> {
     fn style(&self) -> Style {
         self.styles.iter().fold(Style::new().fg(pal::TEXT), |a, s| a.patch(*s))
     }
@@ -123,6 +148,9 @@ impl R {
             code.push_str(s);
             return;
         }
+        if self.in_image == 0 && !s.trim().is_empty() {
+            self.para_text = true;
+        }
         let st = self.style();
         if let Some(t) = &mut self.table {
             if let Some(cell) = t.last_mut().and_then(|r| r.last_mut()) {
@@ -139,6 +167,7 @@ impl R {
             Event::End(tag) => self.end(tag),
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
+                self.para_text = true;
                 let st = self.style().fg(pal::AMBER).bg(INLINE_BG);
                 let span = Span::styled(format!(" {t} "), st);
                 match &mut self.table {
@@ -185,7 +214,10 @@ impl R {
 
     fn start(&mut self, tag: Tag) {
         match tag {
-            Tag::Paragraph => {}
+            Tag::Paragraph => {
+                self.para_images.clear();
+                self.para_text = false;
+            }
             Tag::Heading { level, .. } => {
                 self.flush();
                 self.blank();
@@ -253,7 +285,9 @@ impl R {
                 self.link = true;
                 self.styles.push(Style::new().fg(pal::LINK).add_modifier(Modifier::UNDERLINED));
             }
-            Tag::Image { .. } => {
+            Tag::Image { dest_url, .. } => {
+                self.para_images.push(dest_url.into_string());
+                self.in_image += 1;
                 self.inline.push(Span::styled("\u{f03e} ", Style::new().fg(pal::LILAC)));
                 self.styles.push(Style::new().fg(pal::LILAC).add_modifier(Modifier::ITALIC));
             }
@@ -280,7 +314,9 @@ impl R {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Paragraph => {
-                self.flush();
+                if !self.picture_block() {
+                    self.flush();
+                }
                 if self.lists.is_empty() {
                     self.blank();
                 }
@@ -317,7 +353,11 @@ impl R {
                 }
             }
             TagEnd::Item => self.flush(),
-            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Image => {
+            TagEnd::Image => {
+                self.styles.pop();
+                self.in_image = self.in_image.saturating_sub(1);
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
             TagEnd::Link => {
@@ -333,6 +373,32 @@ impl R {
             TagEnd::MetadataBlock(_) => self.in_meta = false,
             _ => {}
         }
+    }
+
+    /// A paragraph of nothing but pictures, each of which has a size: room for each one, one
+    /// under the other, instead of their alt text. False leaves the paragraph to be written out.
+    fn picture_block(&mut self) -> bool {
+        if self.para_text || self.para_images.is_empty() || self.table.is_some() {
+            return false;
+        }
+        let prefix = self.prefix(false);
+        let indent: usize = prefix.iter().map(|s| s.width()).sum();
+        let avail = self.width.saturating_sub(indent).max(10);
+        let Some(size) = self.size.as_mut() else { return false };
+        let urls = std::mem::take(&mut self.para_images);
+        let Some(sizes) = urls.iter().map(|u| size(u, avail)).collect::<Option<Vec<_>>>() else { return false };
+        self.inline.clear();
+        self.bullet = None;
+        for (url, (cols, rows)) in urls.into_iter().zip(sizes) {
+            self.placed.push(Placed { line: self.out.len(), col: indent as u16, url, cols, rows });
+            for _ in 0..rows {
+                // a space, so the trailing-blank trim at the end doesn't eat the picture's room
+                let mut l = prefix.clone();
+                l.push(Span::raw(" "));
+                self.out.push(Line::from(l));
+            }
+        }
+        true
     }
 
     fn code_block(&mut self, lang: &str, code: &str) {
@@ -431,6 +497,24 @@ fn fit(s: &str, w: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pictures_get_room() {
+        let md = "Before.\n\n![a](a.png)\n\nText with ![b](b.png) in it.\n\n![web](https://x/y.png)\n";
+        let size = &mut |url: &str, _: usize| (!url.contains("://")).then_some((5, 3));
+        let (lines, placed) = super::render_with_images(md, 40, size);
+        // only the paragraph that is just a local picture gets room; the others keep their alt text
+        assert_eq!(placed.len(), 1);
+        let p = &placed[0];
+        assert_eq!((p.url.as_str(), p.cols, p.rows), ("a.png", 5, 3));
+        let text = |l: &ratatui::text::Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(text(&lines[p.line - 1]).trim().is_empty()); // the blank line after "Before."
+        assert!((p.line..p.line + 3).all(|i| text(&lines[i]).trim().is_empty()));
+        assert!(lines.iter().any(|l| text(l).contains("Text with") && text(l).contains('b')));
+        assert!(lines.iter().any(|l| text(l).contains("web")));
+        // the plain render has no room for pictures
+        assert_eq!(super::render(md, 40).len(), lines.len() - 2);
+    }
+
     #[test]
     fn renders() {
         let md = "# Title\n\nSome **bold** and `code`.\n\n- [x] done\n- [ ] todo\n\n> [!NOTE]\n> careful\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";

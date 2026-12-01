@@ -184,6 +184,37 @@ pub fn kitty(png: &[u8], cols: u16, rows: u16) -> String {
     out
 }
 
+/// Sends `png` to the terminal as picture `id`, without showing it yet.
+pub fn kitty_send(id: u32, png: &[u8]) -> String {
+    let data = base64(png);
+    let chunks: Vec<&str> = data.as_bytes().chunks(4096).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    let mut out = String::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(i + 1 < chunks.len());
+        if i == 0 {
+            out += &format!("\x1b_Gf=100,a=t,q=2,i={id},m={more};{chunk}\x1b\\");
+        } else {
+            out += &format!("\x1b_Gm={more};{chunk}\x1b\\");
+        }
+    }
+    out
+}
+
+/// Shows picture `id` (already sent) at the cursor, `cols` by `rows` cells, cropped to the
+/// pixel rectangle `crop` (x, y, width, height) when there is one.
+pub fn kitty_place(id: u32, cols: u16, rows: u16, crop: Option<(u32, u32, u32, u32)>) -> String {
+    let crop = crop.map_or(String::new(), |(x, y, w, h)| format!(",x={x},y={y},w={w},h={h}"));
+    format!("\x1b_Ga=p,q=2,C=1,i={id},c={cols},r={rows}{crop}\x1b\\")
+}
+
+/// Forgets picture `id`, so the terminal frees it.
+pub fn kitty_free(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,q=2,i={id}\x1b\\")
+}
+
+/// Takes every picture off the screen, but the terminal keeps them for placing again.
+pub const UNPLACE: &str = "\x1b_Ga=d,d=a,q=2\x1b\\";
+
 /// Removes every picture this program drew.
 pub const CLEAR: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 

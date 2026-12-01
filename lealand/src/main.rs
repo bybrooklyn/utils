@@ -144,6 +144,12 @@ struct App {
     view_rows: usize,
     view_area: Rect, // where the viewer draws a picture
     menu_area: Rect, // where the right-click menu was drawn, for the mouse
+    doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
+    pics: HashMap<PathBuf, Option<(Vec<u8>, u32, u32)>>, // pictures read for it, as PNG with their size
+    kitty_ids: HashMap<PathBuf, u32>, // pictures the terminal already holds, by the id they were sent as
+    next_id: u32,
+    doc_rect: Rect, // where the markdown's text is drawn
+    shown_doc: Option<(PathBuf, usize, Rect)>, // what the markdown's pictures were last placed for
     sizes: HashMap<PathBuf, Option<u64>>,
     sizes_rx: mpsc::Receiver<(PathBuf, u64)>,
     sizes_tx: mpsc::Sender<(PathBuf, u64)>,
@@ -332,6 +338,7 @@ fn run(app: &mut App) -> io::Result<()> {
         }
         term.draw(|f| app.draw(f))?;
         app.place_image()?;
+        app.place_doc_images()?;
         let wait = if app.busy() { Duration::from_millis(30) } else { Duration::from_secs(1) };
         if event::poll(wait)? {
             match event::read()? {
@@ -399,6 +406,12 @@ impl App {
             view_rows: 1,
             view_area: Rect::default(),
             menu_area: Rect::default(),
+            doc_pics: Vec::new(),
+            pics: HashMap::new(),
+            kitty_ids: HashMap::new(),
+            next_id: 1,
+            doc_rect: Rect::default(),
+            shown_doc: None,
             sizes: HashMap::new(),
             sizes_rx,
             sizes_tx,
@@ -505,12 +518,12 @@ impl App {
         }
         let mut out = io::stdout();
         out.write_all(preview::CLEAR.as_bytes())?;
+        // that freed the markdown's pictures too
+        self.kitty_ids.clear();
+        self.shown_doc = None;
         if let (Some((_, a)), Some((_, png, w, h))) = (&want, &self.image) {
             let a = *a;
-            let ws = terminal::window_size().ok();
-            let (cw, ch) = ws.filter(|s| s.width > 0 && s.columns > 0).map_or((10.0, 20.0), |s| {
-                (s.width as f64 / s.columns as f64, s.height as f64 / s.rows as f64)
-            });
+            let (cw, ch) = cell_px();
             // as big as fits in the pane without stretching
             let scale = (a.width as f64 * cw / *w as f64).min(a.height as f64 * ch / *h as f64).min(1.0); // never blown up past its own size
             let cols = ((*w as f64 * scale / cw).round() as u16).clamp(1, a.width.max(1));
@@ -523,6 +536,71 @@ impl App {
         out.flush()?;
         self.shown_image = want;
         Ok(())
+    }
+
+    /// Puts the markdown's pictures where their room is on screen, cropped where the page's
+    /// edge cuts them. Each is sent to the terminal once and only placed again on a scroll.
+    fn place_doc_images(&mut self) -> io::Result<()> {
+        let want = match &self.mode {
+            Mode::View { path, scroll } if !self.doc_pics.is_empty() && preview::can_draw_images() => Some((path.clone(), *scroll, self.doc_rect)),
+            _ => None,
+        };
+        if want == self.shown_doc {
+            return Ok(());
+        }
+        let mut out = String::new();
+        if self.shown_doc.is_some() {
+            out += preview::UNPLACE;
+        }
+        match &want {
+            None => {
+                for (_, id) in self.kitty_ids.drain() {
+                    out += &preview::kitty_free(id);
+                }
+            }
+            Some((_, scroll, r)) => {
+                for (pl, path) in &self.doc_pics {
+                    let Some((top, rows, at)) = visible(pl.line, pl.rows, *scroll, r.height as usize) else { continue };
+                    let Some(Some((png, w, h))) = self.pics.get(path) else { continue };
+                    let id = match self.kitty_ids.get(path) {
+                        Some(id) => *id,
+                        None => {
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            out += &preview::kitty_send(id, png);
+                            self.kitty_ids.insert(path.clone(), id);
+                            id
+                        }
+                    };
+                    // the rows of pixels that show
+                    let per = *h as f64 / pl.rows as f64;
+                    let (y0, y1) = ((top as f64 * per).round() as u32, (((top + rows) as f64 * per).round() as u32).min(*h));
+                    out += &format!("\x1b[{};{}H", r.y as usize + at + 1, r.x + pl.col + 1);
+                    out += &preview::kitty_place(id, pl.cols, rows, Some((0, y0, *w, y1 - y0)));
+                }
+            }
+        }
+        let mut stdout = io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()?;
+        self.shown_doc = want;
+        Ok(())
+    }
+
+    /// Markdown laid out `width` wide with room for its pictures, and where they go.
+    fn markdown_with_pictures(&mut self, path: &Path, width: u16) -> (Vec<Line<'static>>, Vec<(markdown::Placed, PathBuf)>) {
+        let text = fs::read(path).map(|b| String::from_utf8_lossy(&b[..b.len().min(VIEW_MAX as usize)]).into_owned()).unwrap_or_default();
+        let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let (cw, ch) = cell_px();
+        let pics = &mut self.pics;
+        let mut size = |url: &str, avail: usize| {
+            let p = picture_path(url, &base)?;
+            let (_, w, h) = pics.entry(p.clone()).or_insert_with(|| preview::png(&p)).as_ref()?;
+            Some(fit_cells(*w, *h, avail, cw, ch, PICTURE_ROWS))
+        };
+        let (lines, placed) = markdown::render_with_images(&text, width as usize, &mut size);
+        let placed = placed.into_iter().filter_map(|pl| picture_path(&pl.url, &base).map(|p| (pl, p))).collect();
+        (lines, placed)
     }
 
     fn flash(&mut self, s: impl Into<String>) {
@@ -1010,12 +1088,15 @@ impl App {
             self.view_from_inline = true;
         }
         self.view_lines = None;
+        self.doc_pics.clear();
         self.mode = Mode::View { path, scroll: 0 };
     }
 
     fn close_view(&mut self) {
         self.mode = Mode::Browse;
         self.view_lines = None;
+        self.doc_pics.clear();
+        self.pics.clear();
         if std::mem::take(&mut self.view_from_inline) {
             self.toggle_full = true;
         }
@@ -1446,8 +1527,15 @@ impl App {
             let w = body.width.min(100);
             let text = Rect { x: body.x + (body.width - w) / 2, width: w, ..body };
             if self.view_lines.as_ref().is_none_or(|(p, lw, _)| *p != path || *lw != w) {
-                self.view_lines = Some((path.clone(), w, doc_lines(&path, w)));
+                let (lines, pics) = if is_markdown(&path) && preview::can_draw_images() {
+                    self.markdown_with_pictures(&path, w)
+                } else {
+                    (doc_lines(&path, w), Vec::new())
+                };
+                self.doc_pics = pics;
+                self.view_lines = Some((path.clone(), w, lines));
             }
+            self.doc_rect = Rect { height: rows as u16, ..text };
             let lines = self.view_lines.as_ref().map_or(&[][..], |(_, _, l)| &l[..]);
             let len = lines.len();
             scroll = scroll.min(len.saturating_sub(rows));
@@ -2522,6 +2610,65 @@ fn menu_rect(at: (u16, u16), w: u16, h: u16, area: Rect) -> Rect {
     Rect { x, y, width: w, height: h }
 }
 
+/// Tallest a picture in markdown gets, in rows.
+const PICTURE_ROWS: u16 = 40;
+
+/// A terminal cell's size in pixels (a guess when the terminal won't say).
+fn cell_px() -> (f64, f64) {
+    terminal::window_size()
+        .ok()
+        .filter(|s| s.width > 0 && s.columns > 0 && s.height > 0 && s.rows > 0)
+        .map_or((10.0, 20.0), |s| (s.width as f64 / s.columns as f64, s.height as f64 / s.rows as f64))
+}
+
+/// A `w` by `h` pixel picture in cells: as wide as it is (never blown up) up to `avail`
+/// columns, at most `max_rows` tall, keeping its shape.
+fn fit_cells(w: u32, h: u32, avail: usize, cw: f64, ch: f64, max_rows: u16) -> (u16, u16) {
+    let (w, h) = (w.max(1) as f64, h.max(1) as f64);
+    let mut cols = (w / cw).ceil().min(avail as f64).max(1.0);
+    let mut rows = (h * cols * cw / w / ch).round().max(1.0);
+    if rows > max_rows as f64 {
+        rows = max_rows as f64;
+        cols = (w * rows * ch / h / cw).round().clamp(1.0, avail as f64);
+    }
+    (cols as u16, rows as u16)
+}
+
+/// The local picture a markdown image link in `base` points at, if it is one. Links to the web
+/// are left as their alt text.
+fn picture_path(url: &str, base: &Path) -> Option<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() || url.contains("://") && !url.starts_with("file://") || url.starts_with("data:") {
+        return None;
+    }
+    let url = url.strip_prefix("file://").unwrap_or(url);
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    // %20 and friends, as browsers read them
+    let mut bytes = Vec::new();
+    let mut it = url.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex: Vec<u8> = it.clone().take(2).collect();
+            if let Some(v) = std::str::from_utf8(&hex).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                bytes.push(v);
+                it.nth(1);
+                continue;
+            }
+        }
+        bytes.push(b);
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    let full = if path.is_absolute() { path } else { base.join(path) };
+    fs::canonicalize(full).ok().filter(|p| p.is_file() && preview::is_image(p))
+}
+
+/// Which part of a picture `rows` tall at `line` shows with the page scrolled to `scroll` and
+/// `height` rows on screen: rows cut off its top, rows showing, and the screen row it starts at.
+fn visible(line: usize, rows: u16, scroll: usize, height: usize) -> Option<(u16, u16, usize)> {
+    let (start, end) = (line.max(scroll), (line + rows as usize).min(scroll + height));
+    (start < end).then(|| ((start - line) as u16, (end - start) as u16, start - scroll))
+}
+
 /// The next (or previous) index after `from` whose flag is set.
 fn neighbour(flags: &[bool], from: usize, forward: bool) -> Option<usize> {
     if forward {
@@ -2722,6 +2869,46 @@ mod tests {
         // taller than the view: squeezed into it
         let r = menu_rect((5, 15), 20, 30, area);
         assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
+    }
+
+    #[test]
+    fn pictures_fit_in_cells() {
+        // 640 × 350 at 10 × 20 pixel cells: its own size, 64 × 18 (17.5 rounds up)
+        assert_eq!(fit_cells(640, 350, 100, 10.0, 20.0, 40), (64, 18));
+        // narrower page: scaled down, keeping its shape
+        assert_eq!(fit_cells(640, 350, 32, 10.0, 20.0, 40), (32, 9));
+        // a tall one stops at the most rows, and narrows to keep its shape
+        assert_eq!(fit_cells(100, 2000, 100, 10.0, 20.0, 40), (4, 40));
+        // never nothing
+        assert_eq!(fit_cells(1, 1, 100, 10.0, 20.0, 40), (1, 1));
+    }
+
+    #[test]
+    fn only_the_part_on_screen_shows() {
+        // a 10-row picture at line 5, 20 rows on screen
+        assert_eq!(visible(5, 10, 0, 20), Some((0, 10, 5))); // all of it
+        assert_eq!(visible(5, 10, 8, 20), Some((3, 7, 0))); // top 3 rows scrolled off
+        assert_eq!(visible(5, 10, 0, 8), Some((0, 3, 5))); // bottom cut by the screen's edge
+        assert_eq!(visible(5, 10, 15, 20), None); // scrolled past
+        assert_eq!(visible(30, 10, 0, 20), None); // not reached yet
+    }
+
+    #[test]
+    fn picture_links() {
+        let root = env::temp_dir().join(format!("lealand-pics-{}", std::process::id()));
+        fs::create_dir_all(root.join("img")).unwrap();
+        fs::write(root.join("img/a b.png"), b"x").unwrap();
+        fs::write(root.join("notes.txt"), b"x").unwrap();
+        let want = fs::canonicalize(root.join("img/a b.png")).ok();
+        assert_eq!(picture_path("img/a b.png", &root), want);
+        assert_eq!(picture_path("img/a%20b.png?raw=1", &root), want);
+        assert_eq!(picture_path(&format!("file://{}/img/a b.png", root.display()), Path::new("/")), want);
+        assert_eq!(picture_path("./img/../img/a b.png", &root), want);
+        assert_eq!(picture_path("https://example.com/a.png", &root), None);
+        assert_eq!(picture_path("data:image/png;base64,AAAA", &root), None);
+        assert_eq!(picture_path("notes.txt", &root), None); // not a picture
+        assert_eq!(picture_path("missing.png", &root), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
