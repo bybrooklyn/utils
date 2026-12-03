@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""pcfix: put the desktop back together when audio or KWin shortcuts break.
+
+    pcfix            run every fix
+    pcfix audio      bring back sound outputs that failed to appear
+    pcfix kwin       make KWin's global shortcuts fire again (was kfix)
+    pcfix audio --boot
+                     what the login service runs: wait for PipeWire, then
+                     fix audio only if something is missing
+
+Audio: the onboard USB codec (shows up as "Generic USB Audio") is sometimes
+not ready when PipeWire opens it at boot, so its Headphones / Speaker / S/PDIF
+outputs fail with "Device or resource busy" and never get made.  Any card
+whose active profile promises more outputs or inputs than PipeWire actually
+made is switched off and back on, which makes WirePlumber try again.
+
+KWin: a second kwin_wayland on the same session bus registers the same 'kwin'
+component into kglobalacceld; when it exits it clears the present flag on
+those actions and every KWin shortcut silently stops firing.  Each action is
+unpresented (setInactive), then set again with SetPresent and its own keys,
+which forces a clean unregister/register without changing any keys.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def run(*cmd, check=True):
+    return subprocess.run(cmd, capture_output=True, text=True, check=check).stdout.strip()
+
+
+# ---------------------------------------------------------------- audio
+
+def pactl_json(what):
+    return json.loads(run("pactl", "-f", "json", "list", what) or "[]")
+
+
+def pipewire_up():
+    try:
+        run("pactl", "info")
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+
+
+def restart_pipewire():
+    say("audio: PipeWire is not answering, restarting it")
+    subprocess.run(["systemctl", "--user", "restart",
+                    "pipewire.service", "pipewire-pulse.service", "wireplumber.service"])
+    for _ in range(20):
+        time.sleep(1)
+        if pipewire_up():
+            time.sleep(3)  # let WirePlumber make its nodes
+            return True
+    return False
+
+
+def broken_cards():
+    """Cards whose active profile promises more nodes than exist."""
+    sinks = pactl_json("sinks")
+    sources = [s for s in pactl_json("sources")
+               if s["properties"].get("device.class") != "monitor"]
+    out = []
+    for card in pactl_json("cards"):
+        prof = card.get("active_profile")
+        if not prof or prof == "off" or prof not in card["profiles"]:
+            continue
+        want = card["profiles"][prof]
+        name = card["name"]
+        have_sinks = sum(s["properties"].get("device.name") == name for s in sinks)
+        have_srcs = sum(s["properties"].get("device.name") == name for s in sources)
+        if have_sinks < want["sinks"] or have_srcs < want["sources"]:
+            out.append((name, prof, want["sinks"] - have_sinks, want["sources"] - have_srcs))
+    return out
+
+
+def cycle(card, profile):
+    run("pactl", "set-card-profile", card, "off")
+    time.sleep(1)
+    run("pactl", "set-card-profile", card, profile)
+
+
+def move_streams(old, new):
+    moved = 0
+    for si in pactl_json("sink-inputs"):
+        sink_name = next((s["name"] for s in pactl_json("sinks") if s["index"] == si["sink"]), None)
+        if sink_name == old:
+            subprocess.run(["pactl", "move-sink-input", str(si["index"]), new])
+            moved += 1
+    return moved
+
+
+def fix_audio(boot=False):
+    if boot:
+        # Wait for PipeWire and at least one card, then let WirePlumber settle.
+        for _ in range(60):
+            if pipewire_up() and pactl_json("cards"):
+                break
+            time.sleep(1)
+        time.sleep(5)
+
+    if not pipewire_up() and not restart_pipewire():
+        say("audio: PipeWire still is not running; see journalctl --user -u pipewire")
+        return False
+
+    before = run("pactl", "get-default-sink", check=False)
+    bad = broken_cards()
+    if not bad:
+        say("audio: every output is there, default is", before)
+        return True
+
+    for attempt in range(1, 4):
+        for card, prof, ms, mi in bad:
+            say(f"audio: {card} ({prof}) is missing {ms} output(s), {mi} input(s); "
+                f"switching it off and on (try {attempt})")
+            cycle(card, prof)
+        time.sleep(2 + attempt)
+        bad = broken_cards()
+        if not bad:
+            break
+
+    after = run("pactl", "get-default-sink", check=False)
+    if after and before and after != before:
+        n = move_streams(before, after)
+        say(f"audio: default is now {after}" + (f", moved {n} playing app(s) to it" if n else ""))
+    else:
+        say("audio: default is", after)
+
+    if bad:
+        say("audio: still missing after 3 tries:", ", ".join(c for c, *_ in bad))
+        say("       journalctl --user -b -u pipewire -u wireplumber | grep -i busy")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------- kwin
+
+KGA = ("org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel")
+
+
+def gdbus(method, *args, path=KGA[1], iface=KGA[2]):
+    return run("gdbus", "call", "--session", "--dest", KGA[0], "--object-path", path,
+               "--method", f"{iface}.{method}", *args)
+
+
+def parse_shortcut_infos(text):
+    """Parse the GVariant text for a(ssssssaiai)."""
+    s = r"'((?:[^'\\]|\\.)*)'"
+    pat = r"\(" + ", ".join([s] * 6) + r", \[([^\]]*)\], \[([^\]]*)\]\)"
+    infos = []
+    for m in re.finditer(pat, text):
+        friendly, unique, component, comp_friendly, _c, _cf, keys, _d = m.groups()
+        keys = [int(k) for k in keys.split(",") if k.strip()]
+        infos.append((component, unique, comp_friendly, friendly, keys))
+    return infos
+
+
+def fix_kwin():
+    comp = dict(path="/component/kwin", iface="org.kde.kglobalaccel.Component")
+    try:
+        infos = parse_shortcut_infos(gdbus("allShortcutInfos", **comp))
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        say("kwin: could not reach kglobalaccel:", getattr(e, "stderr", e))
+        return False
+    if not infos:
+        say("kwin: kglobalaccel returned no KWin shortcuts")
+        return False
+    restored = 0
+    for component, unique, comp_friendly, friendly, keys in infos:
+        if component != "kwin" or not keys:
+            continue
+        action_id = json.dumps([component, unique, comp_friendly, friendly])
+        gdbus("setInactive", action_id)
+        gdbus("setShortcut", action_id, json.dumps(keys), "2")
+        restored += 1
+    say(f"kwin: {restored} shortcuts registered again, active: {gdbus('isActive', **comp)}")
+    return True
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv):
+    boot = "--boot" in argv
+    args = [a for a in argv if not a.startswith("-")]
+    if any(a in ("-h", "--help") for a in argv) or len(args) > 1:
+        print(__doc__.strip())
+        return 0
+    what = args[0] if args else "all"
+    fixes = {"audio": lambda: fix_audio(boot), "kwin": fix_kwin}
+    if what == "all":
+        todo = list(fixes)
+    elif what in fixes:
+        todo = [what]
+    else:
+        print(f"pcfix: unknown fix '{what}' (audio, kwin, or nothing for all)", file=sys.stderr)
+        return 2
+    ok = True
+    for name in todo:
+        ok = fixes[name]() and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

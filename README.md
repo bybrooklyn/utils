@@ -5,6 +5,7 @@ General stuff I use every day on my PC and my home server. Each folder is its ow
 | [pirate](pirate/) | qBittorrent inside a Proton VPN tunnel, and nothing else on the VPN. Port forwarding, server failover, no leaks, on Arch, Debian, Ubuntu or Fedora. |
 | [vfios](vfios/) | Keeps every Cloudflare DNS record that points at home on your home's current IP, across all your domains. |
 | [ups-guard](ups-guard/) | When the UPS goes on battery: sheds server load, warns and powers down PCs, tells Claude Code sessions. Uses NUT. |
+| [pcfix](pcfix/) | Brings back sound outputs that didn't show up at boot, and KWin shortcuts that stopped working (this used to be `kfix`). |
 | [quest-wireless-adb](quest-wireless-adb/) | Turns wireless adb back on every time a Meta Quest reboots. |
 | [mc-gate](mc-gate/) | One front door for my Minecraft servers: routes by name, wakes sleeping servers when someone joins, stops empty ones. |
 | [dotfiles](dotfiles/) | My zsh setup and prompt, plus btop, fastfetch and micro configs. |
@@ -30,6 +31,7 @@ Everything here is built for my setup: CachyOS (Arch) with KDE Plasma on Wayland
    bash ~/utils/pirate/install.sh
    bash ~/utils/vfios/install.sh               # on the machine your DNS should follow
    bash ~/utils/quest-wireless-adb/install.sh
+   bash ~/utils/pcfix/install.sh
    bash ~/utils/dotfiles/install.sh
    bash ~/utils/soem/install.sh
    bash ~/utils/lealand/install.sh

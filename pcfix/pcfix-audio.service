@@ -1,0 +1,11 @@
+[Unit]
+Description=pcfix: bring back sound outputs that failed to appear at boot
+Wants=wireplumber.service
+After=wireplumber.service pipewire-pulse.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/pcfix audio --boot
+
+[Install]
+WantedBy=default.target
