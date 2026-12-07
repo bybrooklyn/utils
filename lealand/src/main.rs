@@ -115,6 +115,9 @@ impl Item {
     }
 }
 
+/// A finished folder walk: the move it was started in, the folder, and its bytes and files.
+type SizeDone = (usize, PathBuf, Option<(u64, u64)>);
+
 struct App {
     dir: PathBuf,
     entries: Vec<Entry>,
@@ -150,9 +153,12 @@ struct App {
     next_id: u32,
     doc_rect: Rect, // where the markdown's text is drawn
     shown_doc: Option<(PathBuf, usize, Rect)>, // what the markdown's pictures were last placed for
-    sizes: HashMap<PathBuf, Option<u64>>,
-    sizes_rx: mpsc::Receiver<(PathBuf, u64)>,
-    sizes_tx: mpsc::Sender<(PathBuf, u64)>,
+    sizes: HashMap<PathBuf, Option<(u64, u64)>>, // folder totals: bytes and files, None while counting
+    sizes_rx: mpsc::Receiver<SizeDone>,
+    sizes_tx: mpsc::Sender<SizeDone>,
+    size_queue: std::collections::VecDeque<PathBuf>, // folders waiting for a worker, top row first
+    size_running: usize,
+    size_gen: Arc<std::sync::atomic::AtomicUsize>, // bumped on every move, so walks of a folder you left stop
     msg: Option<(String, Instant)>,
     index: Arc<jump::Index>,
     uid: u32,
@@ -415,6 +421,9 @@ impl App {
             sizes: HashMap::new(),
             sizes_rx,
             sizes_tx,
+            size_queue: Default::default(),
+            size_running: 0,
+            size_gen: Arc::default(),
             msg: err.map(|e| (e, Instant::now())),
             index: jump::start(cfg.skip.clone()),
             uid: unsafe { libc::getuid() },
@@ -479,27 +488,42 @@ impl App {
             || self.esc_at.is_some()
             || self.msg.is_some()
             || self.git_rx.is_some()
+            || self.size_running > 0
             || matches!(self.mode, Mode::Jump { .. })
     }
 
-    /// A folder's total size, worked out by du in the background; None until it's known.
-    fn folder_size(&mut self, path: &Path) -> Option<u64> {
-        while let Ok((p, n)) = self.sizes_rx.try_recv() {
-            self.sizes.insert(p, Some(n));
-        }
+    /// A folder's total size and file count, worked out in the background; None until known.
+    fn folder_size(&mut self, path: &Path) -> Option<(u64, u64)> {
+        self.pump_sizes();
         if let Some(n) = self.sizes.get(path) {
             return *n;
         }
         self.sizes.insert(path.to_path_buf(), None);
-        let (tx, p) = (self.sizes_tx.clone(), path.to_path_buf());
-        thread::spawn(move || {
-            let out = Command::new("du").arg("-sb").arg(&p).stdin(Stdio::null()).stderr(Stdio::null()).output();
-            let n = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next()?.parse().ok());
-            if let Some(n) = n {
-                let _ = tx.send((p, n));
-            }
-        });
+        self.size_queue.push_back(path.to_path_buf());
+        self.pump_sizes();
         None
+    }
+
+    /// Takes in finished walks and starts queued ones, four at a time.
+    fn pump_sizes(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = self.size_gen.load(Relaxed);
+        while let Ok((generation, p, n)) = self.sizes_rx.try_recv() {
+            if generation == now {
+                self.size_running -= 1;
+                if let Some(n) = n {
+                    self.sizes.insert(p, Some(n));
+                }
+            }
+        }
+        while self.size_running < 4 && let Some(p) = self.size_queue.pop_front() {
+            self.size_running += 1;
+            let (tx, gen_now) = (self.sizes_tx.clone(), self.size_gen.clone());
+            thread::spawn(move || {
+                let n = tree_size(&p, || gen_now.load(Relaxed) != now);
+                let _ = tx.send((now, p, n));
+            });
+        }
     }
 
     /// Puts the picture in the viewer, or the selected one over the preview pane, or takes the
@@ -689,6 +713,11 @@ impl App {
         self.git.clear();
         self.counts.clear();
         self.widths = None;
+        // walks of the folder you left stop; their results are dropped
+        self.size_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sizes.clear();
+        self.size_queue.clear();
+        self.size_running = 0;
         self.git_rx = Some(git_status(dir.clone()));
         jump::record(&dir);
     }
@@ -1711,7 +1740,7 @@ impl App {
         f.render_widget(Paragraph::new(right), Rect { x: head.x + head.width.saturating_sub(rw), width: rw.min(head.width), ..head });
         f.render_widget(Paragraph::new(lines), body);
         f.render_widget(Paragraph::new("─".repeat(rule.width as usize).fg(pal::FAINT)), rule);
-        f.render_widget(Paragraph::new(self.footer()), foot);
+        f.render_widget(Paragraph::new(self.footer(foot.width as usize)), foot);
         if let Some(side) = side {
             let side = Rect { y: side.y + 1, height: side.height.saturating_sub(1), ..side };
             let lines = self.preview_lines(side.height.saturating_sub(2) as usize, side.width.saturating_sub(2));
@@ -1721,7 +1750,7 @@ impl App {
             });
             let info = self.selected().map(|e| (e.dir, e.path.clone(), e.size, e.mtime));
             let about = info.map(|(dir, path, size, mtime)| {
-                let size = if dir { self.folder_size(&path).map_or("…".into(), human) } else { human(size) };
+                let size = if dir { self.folder_size(&path).map_or("…".into(), |(b, _)| human(b)) } else { human(size) };
                 Line::from(format!(" {size}  ·  {} ", ago(mtime)).fg(pal::DIM)).right_aligned()
             });
             self.image_area = Rect { x: side.x + 2, y: side.y + 1, width: side.width.saturating_sub(3), height: side.height.saturating_sub(2) };
@@ -1956,7 +1985,7 @@ impl App {
     }
 
     /// The quiet line at the bottom: what's here, or the keys for the screen you're on.
-    fn footer(&self) -> Line<'static> {
+    fn footer(&self, width: usize) -> Line<'static> {
         let say = match &self.mode {
             Mode::Jump { .. } => "tab or enter goes  ·  ↑ ↓ picks  ·  esc cancels".to_string(),
             Mode::Cmd { .. } => "cd somewhere, or any shell command here  ·  tab completes  ·  ↑ ↓ earlier ones  ·  esc".to_string(),
@@ -1968,7 +1997,11 @@ impl App {
                 let folders = self.entries.iter().filter(|e| e.dir).count();
                 let hidden = self.entries.iter().filter(|e| e.hidden).count();
                 let n = self.entries.len();
-                let mut v = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
+                let mut v = Vec::new();
+                if let Some(e) = self.selected() {
+                    v.push(self.about(e));
+                }
+                v.push(format!("{n} item{}", if n == 1 { "" } else { "s" }));
                 if folders > 0 {
                     v.push(format!("{folders} folder{}", if folders == 1 { "" } else { "s" }));
                 }
@@ -1978,10 +2011,32 @@ impl App {
                 if n > self.rows {
                     v.push(format!("{} of {n}", self.sel + 1));
                 }
-                v.join("  ·  ")
+                // the selected item comes first; the folder's counts follow while they fit
+                let mut out = v.remove(0);
+                for part in v {
+                    if 4 + out.width() + 5 + part.width() > width {
+                        break;
+                    }
+                    out = format!("{out}  ·  {part}");
+                }
+                out
             }
         };
         Line::from(format!("    {say}").fg(pal::FAINT))
+    }
+
+    /// The selected file's exact size, or the folder's total and how many files are in it.
+    fn about(&self, e: &Entry) -> String {
+        let name = fit(&format!("{}{}", e.name, if e.dir { "/" } else { "" }), 40).trim_end().to_string();
+        let size = if e.dir {
+            match self.sizes.get(&e.path) {
+                Some(Some((b, files))) => format!("{}  ·  {} file{}", exact_size(*b), thousands(*files as usize), if *files == 1 { "" } else { "s" }),
+                _ => "counting…".into(),
+            }
+        } else {
+            exact_size(e.size)
+        };
+        format!("{name}  {size}")
     }
 
     /// lealand, then the path as ~ › utils › lealand with the folder you're in brightest.
@@ -2044,7 +2099,13 @@ impl App {
         let flags = self.flags(i);
         let size = {
             let e = &self.entries[i];
-            if e.dir { self.count(&e.path.clone()) } else { human(e.size) }
+            if e.dir {
+                // the item count until the walk says how big it is
+                let p = e.path.clone();
+                self.folder_size(&p).map_or_else(|| self.count(&p), |(b, _)| human(b))
+            } else {
+                human(e.size)
+            }
         };
         let e = &self.entries[i];
         let git = self.git.get(&e.name).copied();
@@ -2244,6 +2305,38 @@ fn fold(f: &mut Frame, t: u128) {
             }
         }
     }
+}
+
+/// 4.2M · 4,404,019 bytes, or just 512 bytes when that's all it is.
+fn exact_size(n: u64) -> String {
+    let bytes = format!("{} byte{}", thousands(n as usize), if n == 1 { "" } else { "s" });
+    if n < 1000 { bytes } else { format!("{}  ·  {bytes}", human(n)) }
+}
+
+/// Everything under `root` added up: apparent bytes and files. Links aren't followed and other
+/// filesystems mounted inside aren't entered (so / doesn't walk /proc or network shares).
+/// Gives up, with None, as soon as `stop` says so.
+fn tree_size(root: &Path, stop: impl Fn() -> bool) -> Option<(u64, u64)> {
+    let dev = fs::metadata(root).ok()?.dev();
+    let (mut bytes, mut files, mut stack) = (0u64, 0u64, vec![root.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if stop() {
+                return None;
+            }
+            let Ok(m) = e.metadata() else { continue }; // a DirEntry's metadata doesn't follow links
+            if m.is_dir() {
+                if m.dev() == dev {
+                    stack.push(e.path());
+                }
+            } else {
+                bytes += m.len();
+                files += 1;
+            }
+        }
+    }
+    Some((bytes, files))
 }
 
 fn thousands(n: usize) -> String {
@@ -2909,6 +3002,23 @@ mod tests {
         assert_eq!(picture_path("notes.txt", &root), None); // not a picture
         assert_eq!(picture_path("missing.png", &root), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_size_adds_up_without_following_links() {
+        let root = std::env::temp_dir().join(format!("lealand-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("x"), [0u8; 100]).unwrap();
+        fs::write(root.join("a/b/y"), [0u8; 50]).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("a/loop")).unwrap();
+        let (bytes, files) = tree_size(&root, || false).unwrap();
+        let link_len = fs::symlink_metadata(root.join("a/loop")).unwrap().len();
+        assert_eq!((bytes, files), (150 + link_len, 3));
+        assert_eq!(tree_size(&root, || true), None);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(exact_size(512), "512 bytes");
+        assert_eq!(exact_size(4_404_019), "4.2M  ·  4,404,019 bytes");
     }
 
     #[test]
