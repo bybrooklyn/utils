@@ -1304,6 +1304,16 @@ impl App {
         if self.pending_at.elapsed() > self.cfg.gap {
             self.typed.clear();
         }
+        // D: straight to the trash, unless it's partway through a name or a chord of your own uses it
+        if c == 'D' && self.typed.is_empty() && self.pending.is_empty() && !self.chords.iter().any(|ch| ch.keys.starts_with('D')) {
+            if let Some(e) = self.selected() {
+                let (path, name) = (e.path.clone(), e.name.clone());
+                if self.trash(path) {
+                    self.flash(format!("trashed {name}"));
+                }
+            }
+            return;
+        }
         self.pending_at = Instant::now();
         self.typed.push(c);
         let chord_ahead = self.chords.iter().any(|ch| ch.keys.starts_with(&self.typed));
@@ -1405,19 +1415,25 @@ impl App {
     }
 
     /// Into the desktop trash (Dolphin can put it back), not deleted.
-    fn trash(&mut self, path: PathBuf) {
+    fn trash(&mut self, path: PathBuf) -> bool {
         match Command::new("gio").arg("trash").arg(&path).stdin(Stdio::null()).output() {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
                 let why = String::from_utf8_lossy(&o.stderr);
                 let why = why.lines().next().unwrap_or("").rsplit(": ").next().unwrap_or("").to_string();
-                return self.flash(format!("couldn't trash it: {why}"));
+                self.flash(format!("couldn't trash it: {why}"));
+                return false;
             }
-            Err(e) => return self.flash(format!("couldn't run gio: {}", e.kind())),
+            Err(e) => {
+                self.flash(format!("couldn't run gio: {}", e.kind()));
+                return false;
+            }
         }
-        let sel = self.sel;
+        let (sel, back) = (self.sel, self.back.clone());
         self.go(self.dir.clone(), None, false);
+        self.back = back;
         self.sel = sel.min(self.entries.len().saturating_sub(1));
+        true
     }
 
     /// Opens a file with the app picked for its type, or asks which app that should be.
@@ -1909,6 +1925,7 @@ impl App {
                     ("backspace", "back to the last folder"),
                     ("/", "jump to any folder"),
                     (":", "cd, or a shell command"),
+                    ("D", "to the trash, no questions"),
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "o opens it in its app, esc back"),
@@ -2102,7 +2119,10 @@ impl App {
             if e.dir {
                 // the item count until the walk says how big it is
                 let p = e.path.clone();
-                self.folder_size(&p).map_or_else(|| self.count(&p), |(b, _)| human(b))
+                match self.folder_size(&p) {
+                    Some((b, files)) if files > 0 => human(b),
+                    _ => self.count(&p), // still counting, or no files in it ("empty", "2 items")
+                }
             } else {
                 human(e.size)
             }

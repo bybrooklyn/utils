@@ -22,6 +22,7 @@ The listing is only as wide as its longest name. The last column is empty unless
 - **/** jumps to any folder. Type part of its name and press tab.
 - **a folder's name**, typed out in full, goes into it. `src` in a project goes into `src`. Chords come first: if a chord starts with the same letters, the chord runs.
 - **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder on a screen of its own, and a key after it brings ll back with that screen gone. ↑ ↓ bring back earlier commands.
+- **D** moves the file or folder under the cursor to the trash straight away, without asking (`rm` asks first). Type folder names in lowercase, so `Downloads` doesn't start with a D. A chord of your own that starts with D takes over the key.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
   Right-click a row for a menu: view, open (in its app), open with…, rename, copy path (with
