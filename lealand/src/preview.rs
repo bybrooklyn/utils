@@ -157,8 +157,13 @@ pub fn png(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .ok()?;
-        out.status.success().then_some(out.stdout)?
+            .ok()
+            .filter(|o| o.status.success());
+        match out {
+            Some(o) => o.stdout,
+            None if cfg!(target_os = "macos") => sips(path)?,
+            None => return None,
+        }
     };
     if bytes.len() < 24 || &bytes[1..4] != b"PNG" {
         return None;
@@ -166,6 +171,25 @@ pub fn png(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     Some((bytes, w, h))
+}
+
+/// macOS's own converter, for when ImageMagick isn't installed: to a PNG no bigger than
+/// 1600 pixels, through a file in the temp folder since sips can't write to a pipe.
+fn sips(path: &Path) -> Option<Vec<u8>> {
+    let out = env::temp_dir().join(format!("lealand-{}.png", std::process::id()));
+    let ok = Command::new("sips")
+        .args(["-s", "format", "png", "-Z", "1600"])
+        .arg(path)
+        .arg("--out")
+        .arg(&out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let bytes = ok.then(|| fs::read(&out).ok()).flatten();
+    let _ = fs::remove_file(&out);
+    bytes
 }
 
 /// Escape codes that draw `png` at the cursor, `cols` by `rows` cells.

@@ -1,4 +1,5 @@
-//! "Open with": the installed .desktop apps for a file's type, and the one you picked for that type.
+//! "Open with": the installed apps for a file's type, and the one you picked for that type.
+//! On Linux they're the .desktop files; on macOS, the .app bundles in the usual folders.
 
 use std::{
     collections::HashSet,
@@ -23,7 +24,10 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 pub fn mime(file: &Path) -> String {
-    run("xdg-mime", &["query", "filetype", &file.to_string_lossy()]).unwrap_or_else(|| "application/octet-stream".into())
+    let f = file.to_string_lossy();
+    (if cfg!(target_os = "macos") { None } else { run("xdg-mime", &["query", "filetype", &f]) })
+        .or_else(|| run("file", &["-b", "--mime-type", "--", &f]))
+        .unwrap_or_else(|| "application/octet-stream".into())
 }
 
 fn dirs() -> Vec<PathBuf> {
@@ -37,7 +41,10 @@ fn dirs() -> Vec<PathBuf> {
 
 /// Every app, the ones that say they handle `mime` first (the system default at the very top).
 /// The number is how many of them handle it.
-pub fn list(mime: &str) -> (Vec<App>, usize) {
+pub fn list(mime: &str, file: &Path) -> (Vec<App>, usize) {
+    if cfg!(target_os = "macos") {
+        return list_bundles(mime, file);
+    }
     let default = run("xdg-mime", &["query", "default", mime]);
     let mut seen = HashSet::new();
     let mut all: Vec<App> = dirs()
@@ -57,7 +64,44 @@ pub fn list(mime: &str) -> (Vec<App>, usize) {
     (all, n)
 }
 
+/// macOS: the default app (whatever `open` picks), then the .app bundles whose Info.plist names
+/// this file's extension or type, then the rest.
+fn list_bundles(mime: &str, file: &Path) -> (Vec<App>, usize) {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut all: Vec<(bool, App)> = super::platform::app_dirs()
+        .iter()
+        .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "app") && seen.insert(p.file_name().map(|n| n.to_os_string())))
+        .filter_map(|p| {
+            let app = parse(&p)?;
+            // the plist is usually XML; a binary one just doesn't get ranked
+            let plist = fs::read_to_string(p.join("Contents/Info.plist")).unwrap_or_default().to_lowercase();
+            let says = |s: &str| !s.is_empty() && plist.contains(&format!("<string>{s}</string>"));
+            Some((says(&ext) || says(mime), app))
+        })
+        .collect();
+    all.sort_by_cached_key(|(handles, a)| (!handles, a.name.to_lowercase()));
+    let n = all.iter().filter(|(h, _)| *h).count() + 1;
+    let mut v = vec![default_app()];
+    v.extend(all.into_iter().map(|(_, a)| a));
+    (v, n)
+}
+
+/// The app `open` would pick on its own, as a row in the picker.
+fn default_app() -> App {
+    App { name: "Default app".into(), generic: "whatever macOS opens it with".into(), exec: String::new(), terminal: false, path: PathBuf::new(), mimes: Vec::new() }
+}
+
 pub fn parse(path: &Path) -> Option<App> {
+    if cfg!(target_os = "macos") {
+        if path.as_os_str().is_empty() {
+            return Some(default_app());
+        }
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        return path.is_dir().then(|| App { name, generic: String::new(), exec: String::new(), terminal: false, path: path.to_path_buf(), mimes: Vec::new() });
+    }
     let text = fs::read_to_string(path).ok()?;
     let mut in_entry = false;
     let (mut name, mut generic, mut exec, mut terminal, mut mimes) = (None, String::new(), None, false, Vec::new());
@@ -83,6 +127,14 @@ pub fn parse(path: &Path) -> Option<App> {
 
 /// The app's Exec line with the file filled in.
 pub fn command(app: &App, file: &Path) -> Command {
+    if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        if !app.path.as_os_str().is_empty() {
+            c.arg("-a").arg(&app.path);
+        }
+        c.arg(file); // always absolute, so it can't be taken for an option
+        return c;
+    }
     let f = file.to_string_lossy();
     let mut placed = false;
     let mut args: Vec<String> = Vec::new();

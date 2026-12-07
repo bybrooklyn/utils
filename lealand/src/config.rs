@@ -19,6 +19,18 @@ pub fn csv_path() -> PathBuf {
 
 pub const SKIP: [&str; 11] = ["node_modules", "target", "__pycache__", "venv", ".venv", "dist", "steamapps", "drive_c", "go/pkg", "Android/Sdk", "Steam"];
 
+/// On a Mac the / index also skips ~/Library (huge, and all app data) and the like.
+const SKIP_MAC: [&str; 4] = ["Library", "Applications", "Pictures/Photos Library.photoslibrary", "Music/Music"];
+
+/// The folders the / index skips unless lealand.toml says otherwise.
+pub fn skip_defaults() -> Vec<&'static str> {
+    let mut v = SKIP.to_vec();
+    if cfg!(target_os = "macos") {
+        v.extend(SKIP_MAC);
+    }
+    v
+}
+
 const DEFAULT_TOML: &str = r#"# lealand settings. ll wrote this the first time it ran; change anything you like, ll keeps
 # your edits. The chords are in lealand.csv next to this file.
 
@@ -44,6 +56,7 @@ skip = SKIP_LIST
 "#;
 
 /// The chords ll starts with: keys, action, command.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_CHORDS: [(&str, &str, &str); 11] = [
     ("qq", "quit", ""),
     ("?", "help", ""),
@@ -56,6 +69,22 @@ pub const DEFAULT_CHORDS: [(&str, &str, &str); 11] = [
     ("mkcl", "mkdir-exit", "claude"),
     ("rm", "trash", ""),
     ("tt", "spawn", r#"ghostty +new-tab --working-directory="$PWD""#),
+];
+
+/// On a Mac: Finder instead of Dolphin, and a new Ghostty window (its CLI can't open a tab there).
+#[cfg(target_os = "macos")]
+pub const DEFAULT_CHORDS: [(&str, &str, &str); 11] = [
+    ("qq", "quit", ""),
+    ("?", "help", ""),
+    ("fu", "full", ""),
+    ("op", "open-with", ""),
+    ("cl", "exit", "claude"),
+    ("fi", "spawn", "open ."),
+    ("code", "spawn", "code ."),
+    ("mk", "mkdir", ""),
+    ("mkcl", "mkdir-exit", "claude"),
+    ("rm", "trash", ""),
+    ("tt", "spawn", r#"open -na Ghostty --args --working-directory="$PWD""#),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,7 +136,7 @@ pub fn load() -> (Config, Option<String>) {
         .and_then(|t| t.get("skip"))
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_else(|| SKIP.map(String::from).to_vec());
+        .unwrap_or_else(|| skip_defaults().into_iter().map(String::from).collect());
     let openers = d
         .get("openers")
         .and_then(|t| t.as_table())
@@ -126,7 +155,7 @@ pub fn load() -> (Config, Option<String>) {
 
 /// Writes lealand.toml, carrying over the old no-flag and apps files from before it existed.
 fn first_toml() {
-    let list = format!("[{}]", SKIP.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", "));
+    let list = format!("[{}]", skip_defaults().iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", "));
     let mut d: DocumentMut = DEFAULT_TOML.replace("SKIP_LIST", &list).parse().expect("the default settings parse");
     let old_flag = dir().join("no-flag");
     if old_flag.exists() {

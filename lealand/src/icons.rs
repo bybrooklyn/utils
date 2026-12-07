@@ -5,6 +5,9 @@ pub fn icon(name: &str, dir: bool, link: bool, exec: bool, open: bool) -> char {
     if !dir && let Some(c) = holy_c(name) {
         return c;
     }
+    if dir && cfg!(target_os = "macos") && lower.ends_with(".app") {
+        return '\u{f08c6}'; // an app bundle
+    }
     if dir {
         return folder(&lower).unwrap_or(match (link, open) {
             (true, _) => '\u{f482}',

@@ -84,6 +84,20 @@ The first run writes `~/.config/lealand/lealand.toml` with every setting and a c
 
 It opens with a short animation: a few lines on what it read, then the willow, which dissolves into the listing. It takes about a second, and any key skips it and still does what that key does. Quitting has one too: the listing falls apart into leaves. `ll --disable-flag` turns both off for good and `ll --enable-flag` brings them back. `ll --flag` just shows the wordmark. `lealand` works as a name for `ll` too. It also skips itself in terminals under 82 columns or 26 rows.
 
+## On a Mac
+
+lealand runs on macOS too (in Ghostty, kitty, WezTerm or iTerm2; Terminal.app can't show its colours). The differences:
+
+- Opening a file uses its default app, the way Finder would. `op` lists the apps in `/Applications` (and `~/Applications`, and the system ones), with the apps that say they open that kind of file first.
+- `.app` bundles open like apps instead of being walked into.
+- Copy path uses `pbcopy`. `rm` and `D` use the `trash` command when there is one, and otherwise Finder, so Put Back works.
+- `fi` opens Finder, and `tt` opens a new Ghostty window, since Ghostty's command line can't open a tab on macOS.
+- `/` skips `~/Library`, `~/Applications` and the Photos and Music libraries.
+- Pictures are converted with ImageMagick if it's installed, otherwise with macOS's own `sips`.
+- `ll fetch` reads sysctl, `vm_stat`, the mounted volumes and Homebrew, and `system_profiler` for the graphics and monitors.
+
+On both systems, only real programs run when opened: binaries and scripts that start with `#!`. A text file that merely has its exec bit set (common after a USB stick or a zip) opens like any other file.
+
 ## Install
 
 ```sh

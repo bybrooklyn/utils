@@ -7,6 +7,7 @@ mod icons;
 mod jump;
 mod logo;
 mod markdown;
+mod platform;
 mod preview;
 mod sysinfo;
 
@@ -75,6 +76,7 @@ struct Entry {
     mode: u32,
     uid: u32,
     link: Option<String>,
+    exec: bool, // a real program: a binary or a #! script with its exec bit set, not just any file with the bit
 }
 
 enum Mode {
@@ -256,7 +258,7 @@ fn main() {
 /// `ll fetch`: this machine, grouped and coloured, like fastfetch without the logo.
 fn fetch() {
     use std::io::IsTerminal;
-    let mut lines = sysinfo::lines(&sysinfo::all(), true);
+    let mut lines = sysinfo::lines(&sysinfo::all(true), true);
     if io::stdout().is_terminal() {
         let swatch: Vec<Span> = [pal::DIR, pal::LEAF, pal::LINK, pal::LILAC, pal::ROSE, pal::AMBER, pal::RED, pal::TEXT, pal::DIM]
             .into_iter()
@@ -1131,15 +1133,10 @@ impl App {
 
     /// Puts the full path on the clipboard.
     fn copy(&mut self, path: &Path) {
-        let ok = Command::new("wl-copy")
-            .arg("--")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        self.flash(if ok { format!("copied {}", tilde(path)) } else { "couldn't copy it: wl-copy is missing or failed".into() });
+        match platform::copy(path.as_os_str()) {
+            Ok(()) => self.flash(format!("copied {}", tilde(path))),
+            Err(e) => self.flash(format!("couldn't copy it: {e}")),
+        }
     }
 
     /// Reads a file or shows a picture fullscreen. From the inline view it takes the whole
@@ -1182,7 +1179,7 @@ impl App {
             return self.goto_anchor(anchor);
         }
         if url.contains("://") && !url.starts_with("file://") || url.starts_with("mailto:") {
-            let mut c = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+            let mut c = Command::new(platform::opener());
             c.arg(url);
             return match detach(c) {
                 Ok(()) => self.flash(format!("opened {}", fit(url, 50).trim_end())),
@@ -1273,15 +1270,27 @@ impl App {
     /// viewer, or a file with its app.
     fn enter(&mut self) {
         match self.selected() {
+            Some(e) if e.dir && platform::is_bundle(&e.path) => {
+                // an app on macOS is a folder, but it opens like an app
+                let mut c = Command::new("open");
+                c.arg(&e.path);
+                if let Err(err) = detach(c) {
+                    self.flash(format!("couldn't open it: {err}"));
+                }
+            }
             Some(e) if e.dir => self.go(e.path.clone(), None, true),
-            Some(e) if e.name.ends_with(".desktop") => {
+            Some(e) if cfg!(target_os = "linux") && e.name.ends_with(".desktop") => {
                 let mut c = Command::new("gio");
                 c.arg("launch").arg(&e.path);
                 if let Err(err) = detach(c) {
                     self.flash(format!("couldn't launch it: {err}"));
                 }
             }
-            Some(e) if e.mode & 0o111 != 0 => {
+            Some(e) if e.exec && platform::quarantined(&e.path) => {
+                let name = e.name.clone();
+                self.flash(format!("macOS quarantined {name} as a download; xattr -d com.apple.quarantine {name} lets it run"));
+            }
+            Some(e) if e.exec => {
                 // programs and scripts run here, and wait for a key after so the output can be read
                 let mut c = Command::new(&e.path);
                 c.current_dir(&self.dir);
@@ -1575,20 +1584,11 @@ impl App {
         }
     }
 
-    /// Into the desktop trash (Dolphin can put it back), not deleted.
+    /// Into the desktop trash (Dolphin or Finder can put it back), not deleted.
     fn trash(&mut self, path: PathBuf) -> bool {
-        match Command::new("gio").arg("trash").arg(&path).stdin(Stdio::null()).output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let why = String::from_utf8_lossy(&o.stderr);
-                let why = why.lines().next().unwrap_or("").rsplit(": ").next().unwrap_or("").to_string();
-                self.flash(format!("couldn't trash it: {why}"));
-                return false;
-            }
-            Err(e) => {
-                self.flash(format!("couldn't run gio: {}", e.kind()));
-                return false;
-            }
+        if let Err(why) = platform::trash(&path) {
+            self.flash(format!("couldn't trash it: {why}"));
+            return false;
         }
         let (sel, back) = (self.sel, self.back.clone());
         self.go(self.dir.clone(), None, false);
@@ -1608,7 +1608,16 @@ impl App {
                 }
                 return;
             }
-        let (apps, handles) = apps::list(&mime);
+        if !ask && cfg!(target_os = "macos") {
+            // a Mac has a default app for everything; op picks a different one
+            let mut c = Command::new("open");
+            c.arg(&file);
+            return match detach(c) {
+                Ok(()) => self.flash("opened in its default app, op picks another"),
+                Err(e) => self.flash(format!("couldn't open it: {e}")),
+            };
+        }
+        let (apps, handles) = apps::list(&mime, &file);
         if apps.is_empty() {
             return self.flash("no apps found");
         }
@@ -1643,9 +1652,9 @@ impl App {
 
     /// The column that only says something when a file is unusual.
     fn flags(&mut self, i: usize) -> String {
-        let (uid, mode, dir, broken) = {
+        let (uid, mode, exec, broken) = {
             let e = &self.entries[i];
-            (e.uid, e.mode, e.dir, e.link.is_some() && !e.path.exists())
+            (e.uid, e.mode, e.exec, e.link.is_some() && !e.path.exists())
         };
         let mut f = Vec::new();
         if broken {
@@ -1658,7 +1667,7 @@ impl App {
         if uid != self.uid && uid != dir_uid {
             f.push(self.user(uid));
         }
-        if !dir && mode & 0o111 != 0 {
+        if exec {
             f.push("exec".into());
         }
         if uid == self.uid && mode & 0o077 == 0 {
@@ -1778,7 +1787,7 @@ impl App {
                 }
                 self.scrollbar = Some((x, body.y, rows, len));
             }
-            let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} lines") };
+            let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} line{}", if len == 1 { "" } else { "s" }) };
             let back = if self.view_back.is_empty() { "esc back" } else { "esc back a page" };
             (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)])
         };
@@ -2066,7 +2075,7 @@ impl App {
     /// The ? screen: the wordmark with this machine beside it (or under it when it's narrow), then
     /// the chords in groups and the keys, each as a little key cap.
     fn help_lines(&mut self, width: usize) -> Vec<Line<'static>> {
-        let info = self.sys.get_or_insert_with(|| sysinfo::lines(&sysinfo::all(), true)).clone();
+        let info = self.sys.get_or_insert_with(|| sysinfo::lines(&sysinfo::all(false), true)).clone();
         let indent = |l: Line<'static>, n: usize| {
             let mut spans = vec![Span::raw(" ".repeat(n))];
             spans.extend(l.spans);
@@ -2347,7 +2356,7 @@ impl App {
             Style::new().fg(pal::DIR).add_modifier(Modifier::BOLD)
         } else if e.link.is_some() {
             Style::new().fg(pal::LINK)
-        } else if e.mode & 0o111 != 0 {
+        } else if e.exec {
             Style::new().fg(pal::LEAF)
         } else {
             Style::new().fg(pal::TEXT)
@@ -2371,7 +2380,7 @@ impl App {
         let mut l = Line::from(vec![
             Span::raw(" "),
             Span::styled(if selected { "▎ " } else { "  " }, Style::new().fg(pal::DIR)),
-            Span::styled(format!("{}  ", icons::icon(&e.name, e.dir, e.link.is_some(), e.mode & 0o111 != 0, selected)), base.remove_modifier(Modifier::BOLD)),
+            Span::styled(format!("{}  ", icons::icon(&e.name, e.dir, e.link.is_some(), e.exec, selected)), base.remove_modifier(Modifier::BOLD)),
             Span::styled(fit(&name, name_w), base),
             Span::styled(format!("    {size:>9}"), dim),
             Span::styled(format!("    {:<9}", ago(e.mtime)), dim),
@@ -2653,6 +2662,8 @@ fn friendly(cmd: &str) -> String {
     let name = match first {
         "claude" => "Claude Code",
         "dolphin" => "Dolphin",
+        "open" if cmd == "open ." => "Finder",
+        "open" if cmd.contains("Ghostty") => "a new Ghostty window",
         "code" => "VS Code",
         "ghostty" if cmd.contains("+new-tab") => "a new Ghostty tab",
         "ghostty" => "Ghostty",
@@ -2747,6 +2758,7 @@ fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
                 mtime: meta.modified().ok(),
                 mode: meta.mode(),
                 uid: meta.uid(),
+                exec: !meta.is_dir() && meta.mode() & 0o111 != 0 && platform::runnable(&path),
                 name,
                 path,
                 link,
@@ -3106,7 +3118,7 @@ fn ago(t: Option<SystemTime>) -> String {
 }
 
 fn icon(e: &Entry) -> char {
-    icons::icon(&e.name, e.dir, e.link.is_some(), e.mode & 0o111 != 0, false)
+    icons::icon(&e.name, e.dir, e.link.is_some(), e.exec, false)
 }
 
 /// The top hit when its name is the whole of `q`, and whether no longer name among the hits starts with `q`.

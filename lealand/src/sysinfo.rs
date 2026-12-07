@@ -1,5 +1,7 @@
-//! What this machine is, for `ll fetch` and the ? screen. Read from /proc and /sys, plus
-//! kscreen-doctor on KDE for refresh rates and scaling.
+//! What this machine is, for `ll fetch` and the ? screen. On Linux it's read from /proc and
+//! /sys, plus kscreen-doctor on KDE for refresh rates and scaling; on macOS from sysctl, vm_stat,
+//! the mounted filesystems and (for `ll fetch` only, it's slow) system_profiler.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use crate::pal;
 use ratatui::{
@@ -21,7 +23,19 @@ fn item(group: &'static str, icon: char, label: &'static str, value: String) -> 
     Item { group, icon, label, value, bar: None }
 }
 
-pub fn all() -> Vec<Item> {
+/// Everything there is to say. `full` adds what's slow to find out (on macOS, the graphics and
+/// monitors), which `ll fetch` wants and the ? screen can do without.
+pub fn all(full: bool) -> Vec<Item> {
+    #[cfg(target_os = "macos")]
+    return mac::all(full);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = full;
+        linux()
+    }
+}
+
+fn linux() -> Vec<Item> {
     let mut v = vec![
         item("system", '\u{f303}', "os", os()),
         item("system", '\u{f2db}', "board", board()),
@@ -62,7 +76,10 @@ fn board() -> String {
 }
 
 fn uptime() -> String {
-    let secs = read("/proc/uptime").split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    duration(read("/proc/uptime").split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
+}
+
+fn duration(secs: u64) -> String {
     let (d, h, m) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
     match (d, h) {
         (0, 0) => format!("{m} min"),
@@ -357,7 +374,8 @@ fn addresses() -> Vec<String> {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-            if ["lo", "tun", "wg", "docker", "br-", "veth", "virbr"].iter().any(|p| name.starts_with(p)) {
+            // loopback and virtual ones, on Linux and macOS
+            if ["lo", "tun", "wg", "docker", "br-", "veth", "virbr", "utun", "awdl", "llw", "bridge", "anpi", "gif", "stf", "ap1"].iter().any(|p| name.starts_with(p)) {
                 continue;
             }
             let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
@@ -369,6 +387,192 @@ fn addresses() -> Vec<String> {
     out
 }
 
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let name = String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned();
+    name.strip_suffix(".local").map(String::from).unwrap_or(name)
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{Item, duration, gb, item};
+    use std::{env, ffi::CString, fs, process::Command};
+
+    fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
+        let c = CString::new(name).ok()?;
+        let mut len = 0usize;
+        unsafe {
+            if libc::sysctlbyname(c.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 || len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            if libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) != 0 {
+                return None;
+            }
+            buf.truncate(len);
+            Some(buf)
+        }
+    }
+
+    fn sysctl(name: &str) -> String {
+        sysctl_bytes(name).map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string()).unwrap_or_default()
+    }
+
+    fn sysctl_num(name: &str) -> Option<u64> {
+        let b = sysctl_bytes(name)?;
+        Some(match b.len() {
+            4 => u32::from_ne_bytes(b[..4].try_into().ok()?) as u64,
+            8 => u64::from_ne_bytes(b[..8].try_into().ok()?),
+            _ => return None,
+        })
+    }
+
+    fn out(cmd: &str, args: &[&str]) -> String {
+        Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    }
+
+    pub fn all(full: bool) -> Vec<Item> {
+        let mut v = vec![
+            item("system", '\u{f179}', "os", format!("{} {} {}", out("sw_vers", &["-productName"]), out("sw_vers", &["-productVersion"]), env::consts::ARCH)),
+            item("system", '\u{f2db}', "model", sysctl("hw.model")),
+            item("system", '\u{f17c}', "kernel", format!("Darwin {}", sysctl("kern.osrelease"))),
+            item("system", '\u{f017}', "uptime", uptime()),
+            item("system", '\u{f187}', "packages", packages()),
+            item("system", '\u{f108}', "desktop", "Aqua".into()),
+            item("system", '\u{f489}', "shell", env::var("SHELL").unwrap_or_default().rsplit('/').next().unwrap_or("").to_string()),
+            item("system", '\u{f120}', "terminal", env::var("TERM_PROGRAM").unwrap_or_else(|_| env::var("TERM").unwrap_or_default())),
+            item("system", '\u{f1ab}', "language", env::var("LANG").unwrap_or_default()),
+            item("hardware", '\u{f2db}', "cpu", cpu()),
+        ];
+        if full {
+            let (gpus, screens) = displays();
+            v.extend(gpus.into_iter().map(|g| item("hardware", '\u{f26c}', "gpu", g)));
+            v.extend(memory());
+            v.extend(screens.into_iter().map(|m| item("display", '\u{f108}', "monitor", m)));
+        } else {
+            v.extend(memory());
+        }
+        v.extend(disks());
+        v.extend(super::addresses().into_iter().map(|a| item("network", '\u{f0ac}', "local ip", a)));
+        v.retain(|i| !i.value.is_empty());
+        v
+    }
+
+    fn uptime() -> String {
+        // kern.boottime is a struct timeval; its seconds come first
+        let Some(b) = sysctl_bytes("kern.boottime").filter(|b| b.len() >= 8) else { return String::new() };
+        let boot = i64::from_ne_bytes(b[..8].try_into().unwrap());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        duration((now - boot).max(0) as u64)
+    }
+
+    fn packages() -> String {
+        let count = |p: &str| fs::read_dir(p).map(|d| d.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0);
+        let prefix = if fs::metadata("/opt/homebrew").is_ok() { "/opt/homebrew" } else { "/usr/local" };
+        let (brew, casks) = (count(&format!("{prefix}/Cellar")), count(&format!("{prefix}/Caskroom")));
+        let mut parts = Vec::new();
+        if brew > 0 {
+            parts.push(format!("{brew} brew"));
+        }
+        if casks > 0 {
+            parts.push(format!("{casks} casks"));
+        }
+        parts.join(", ")
+    }
+
+    fn cpu() -> String {
+        let name = sysctl("machdep.cpu.brand_string").replace("(R)", "").replace("(TM)", "");
+        // Apple silicon has performance and efficiency cores; Intel Macs don't say
+        match (sysctl_num("hw.perflevel0.physicalcpu"), sysctl_num("hw.perflevel1.physicalcpu")) {
+            (Some(p), Some(e)) => format!("{name}, {p} performance + {e} efficiency cores"),
+            _ => format!("{name}, {} threads", sysctl_num("hw.logicalcpu").unwrap_or(0)),
+        }
+    }
+
+    fn memory() -> Vec<Item> {
+        let total = sysctl_num("hw.memsize").unwrap_or(0) as f64;
+        let vm = out("vm_stat", &[]);
+        let page = vm.split("page size of ").nth(1).and_then(|r| r.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(16384.0);
+        let pages = |key: &str| vm.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);
+        // what Activity Monitor calls used: app memory, wired and compressed
+        let used = (pages("Pages active:") + pages("Pages wired down:") + pages("Pages occupied by compressor:")) * page;
+        let gib = 1073741824.0;
+        let mut v = Vec::new();
+        if total > 0.0 {
+            v.push(Item { group: "hardware", icon: '\u{f2db}', label: "memory", value: format!("{:.1} of {:.0} GiB", used / gib, total / gib), bar: Some(used / total) });
+        }
+        // vm.swapusage: total, available, used, as u64s
+        if let Some(b) = sysctl_bytes("vm.swapusage").filter(|b| b.len() >= 24) {
+            let n = |i: usize| u64::from_ne_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()) as f64;
+            let (st, su) = (n(0), n(2));
+            if st > 0.0 {
+                v.push(Item { group: "hardware", icon: '\u{f0c5}', label: "swap", value: format!("{:.1} of {:.0} GiB", su / gib, st / gib), bar: Some(su / st) });
+            }
+        }
+        v
+    }
+
+    /// The graphics and the monitors, from system_profiler's JSON (read by hand: a handful of
+    /// keys isn't worth a JSON library).
+    fn displays() -> (Vec<String>, Vec<String>) {
+        let json = out("system_profiler", &["SPDisplaysDataType", "-json"]);
+        let values = |key: &str| -> Vec<(usize, String)> {
+            let pat = format!("\"{key}\" : \"");
+            json.match_indices(&pat).filter_map(|(i, _)| {
+                let rest = &json[i + pat.len()..];
+                Some((i, rest[..rest.find('"')?].to_string()))
+            }).collect()
+        };
+        let cores = values("sppci_cores");
+        let gpus = values("sppci_model")
+            .into_iter()
+            .map(|(i, m)| match cores.iter().find(|(j, _)| *j > i) {
+                Some((_, c)) => format!("{m}, {c} cores"),
+                None => m,
+            })
+            .collect();
+        // each monitor is an object with a _name, then its resolution further on
+        let names = values("_name");
+        let screens = values("_spdisplays_resolution")
+            .into_iter()
+            .map(|(i, res)| {
+                let name = names.iter().rev().find(|(j, _)| *j < i).map_or("", |(_, n)| n.as_str());
+                let res = res.replace(" x ", "×").replace(".00Hz", " Hz");
+                if name.is_empty() { res } else { format!("{name}  {res}") }
+            })
+            .collect();
+        (gpus, screens)
+    }
+
+    /// The startup disk and anything under /Volumes, by the space their filesystem has.
+    fn disks() -> Vec<Item> {
+        let mut list: *mut libc::statfs = std::ptr::null_mut();
+        let n = unsafe { libc::getmntinfo(&mut list, libc::MNT_NOWAIT) };
+        if n <= 0 || list.is_null() {
+            return Vec::new();
+        }
+        let mounts = unsafe { std::slice::from_raw_parts(list, n as usize) };
+        let text = |c: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
+        let mut seen = std::collections::HashSet::new();
+        mounts
+            .iter()
+            .filter_map(|m| {
+                let (at, from, fs_type) = (text(&m.f_mntonname), text(&m.f_mntfromname), text(&m.f_fstypename));
+                if !from.starts_with("/dev/") || !(at == "/" || at.starts_with("/Volumes/")) || !seen.insert(from) || m.f_blocks == 0 {
+                    return None;
+                }
+                let total = m.f_blocks as f64 * m.f_bsize as f64;
+                let used = total - m.f_bavail as f64 * m.f_bsize as f64;
+                let name = at.strip_prefix("/Volumes/").unwrap_or(&at).to_string();
+                Some(Item { group: "storage", icon: '\u{f0a0}', label: "disk", value: format!("{name}  {} of {}, {fs_type}", gb(used), gb(total)), bar: Some(used / total) })
+            })
+            .collect()
+    }
+}
+
 /// The items as styled lines, grouped under small headings, with bars for how full things are.
 /// `head` puts user@host and a rule on top.
 pub fn lines(items: &[Item], head: bool) -> Vec<Line<'static>> {
@@ -376,7 +580,7 @@ pub fn lines(items: &[Item], head: bool) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if head {
         let user = env::var("USER").unwrap_or_default();
-        let host = read("/proc/sys/kernel/hostname");
+        let host = hostname();
         out.push(Line::from(vec![
             Span::styled(user.clone(), Style::new().fg(pal::TEXT).add_modifier(Modifier::BOLD)),
             Span::styled("@", Style::new().fg(pal::FAINT)),
