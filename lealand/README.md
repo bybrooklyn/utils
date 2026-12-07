@@ -101,10 +101,14 @@ On both systems, only real programs run when opened: binaries and scripts that s
 ## Install
 
 ```sh
-bash ~/utils/lealand/install.sh
+curl -fsSL https://raw.githubusercontent.com/bybrooklyn/utils/main/lealand/get.sh | sh
 ```
 
-It needs cargo, a Nerd Font for the icons, and a terminal with 24-bit colour. The `ll` zsh function does the cd, so it has to be in `~/.zshrc`. The dotfiles zshrc has it, and the installer prints the block if yours doesn't.
+It builds lealand from source with cargo (Rust 1.89 or newer; it tells you how to get Rust if you don't have it), puts `ll` in `~/.cargo/bin`, and adds the `ll` shell function to `~/.zshrc`, or `~/.bashrc` if bash is your shell. The function is what lets ll cd your shell, and it goes between `# >>> lealand` and `# <<< lealand` lines. Running it again updates ll and leaves the function alone. `LEALAND_REF=<branch>` builds another branch. It works the same on Linux and macOS.
+
+From a clone of this repo, `bash ~/utils/lealand/install.sh` does the same from the files you have.
+
+It needs a Nerd Font for the icons and a terminal with 24-bit colour. bat (coloured code) and ImageMagick (pictures that aren't PNG, on Linux) are optional.
 
 ## Files
 
@@ -116,6 +120,6 @@ It needs cargo, a Nerd Font for the icons, and a terminal with 24-bit colour. Th
 | `~/.local/share/lealand/visits` | where you've been, for ranking `/` |
 | `~/.cache/lealand/dirs` | the folder index, rebuilt in the background when it's over an hour old |
 
-To remove it: `cargo uninstall lealand`, delete those files, and take the block starting `# lealand (~/utils/lealand)` out of the zshrc.
+To remove it: `cargo uninstall lealand`, delete those files, and take the lealand block out of your `~/.zshrc` or `~/.bashrc` (between `# >>> lealand` and `# <<< lealand`, or starting `# lealand (~/utils/lealand)` if it came from the dotfiles).
 
 The wordmark is set in [Instrument Serif](https://github.com/Instrument/instrument-serif) Italic (SIL Open Font License) with a willow drawn in code. `logo/make.py` makes both SVGs and the terminal version.

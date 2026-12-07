@@ -22,7 +22,7 @@ if grep -q _ll_visit "$HOME/.zshrc" 2>/dev/null; then
 else
     printf '\n  ~/.zshrc needs the ll function, or ll can'\''t cd your shell. Either run\n'
     printf '  bash ~/utils/dotfiles/install.sh, or paste this block at the end of ~/.zshrc:\n\n'
-    sed -n '/^# lealand (~/,$p' "$HERE/../dotfiles/home/zshrc" | sed 's/^/    /'
+    LEALAND_BLOCK=zsh sh "$HERE/get.sh" | sed 's/^/    /'
     printf '\n'
 fi
 echo "Done. Open a new terminal and type ll."

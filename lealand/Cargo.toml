@@ -2,6 +2,7 @@
 name = "lealand"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"  # ratatui and its dependencies need this; get.sh checks it
 description = "lealand: an inline directory browser with typed chords, run as ll"
 license = "MIT OR Apache-2.0"
 
