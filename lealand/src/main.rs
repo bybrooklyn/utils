@@ -90,6 +90,19 @@ enum Mode {
     Rename { from: PathBuf, text: String },
 }
 
+/// The viewer's footer buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewBtn {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Prev,
+    Next,
+    Open,
+    Back,
+}
+
 /// What the right-click menu offers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Item {
@@ -146,6 +159,16 @@ struct App {
     view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
     view_rows: usize,
     view_area: Rect, // where the viewer draws a picture
+    view_links: Vec<markdown::Link>, // the links in the markdown being read, where they're drawn
+    view_anchors: Vec<(String, usize)>, // its headings' anchors, and the line each is on
+    view_back: Vec<(PathBuf, usize)>, // documents a link was followed from, and how far down they were
+    view_goto: Option<String>, // an anchor to scroll to once the document is laid out
+    view_hover: Option<usize>, // the link under the pointer, by id
+    view_buttons: Vec<(u16, u16, ViewBtn)>, // the footer's buttons, from column to column
+    view_foot: u16, // the row they're on
+    view_btn_hover: Option<ViewBtn>,
+    scrollbar: Option<(u16, u16, usize, usize)>, // column, top row, rows tall, lines in the document
+    dragging: bool, // the scrollbar's thumb is held
     menu_area: Rect, // where the right-click menu was drawn, for the mouse
     doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
     pics: HashMap<PathBuf, Option<(Vec<u8>, u32, u32)>>, // pictures read for it, as PNG with their size
@@ -411,6 +434,16 @@ impl App {
             view_lines: None,
             view_rows: 1,
             view_area: Rect::default(),
+            view_links: Vec::new(),
+            view_anchors: Vec::new(),
+            view_back: Vec::new(),
+            view_goto: None,
+            view_hover: None,
+            view_buttons: Vec::new(),
+            view_foot: 0,
+            view_btn_hover: None,
+            scrollbar: None,
+            dragging: false,
             menu_area: Rect::default(),
             doc_pics: Vec::new(),
             pics: HashMap::new(),
@@ -612,19 +645,18 @@ impl App {
     }
 
     /// Markdown laid out `width` wide with room for its pictures, and where they go.
-    fn markdown_with_pictures(&mut self, path: &Path, width: u16) -> (Vec<Line<'static>>, Vec<(markdown::Placed, PathBuf)>) {
+    fn markdown_with_pictures(&mut self, path: &Path, width: u16) -> markdown::Page {
         let text = fs::read(path).map(|b| String::from_utf8_lossy(&b[..b.len().min(VIEW_MAX as usize)]).into_owned()).unwrap_or_default();
         let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let (cw, ch) = cell_px();
         let pics = &mut self.pics;
+        let draw = preview::can_draw_images();
         let mut size = |url: &str, avail: usize| {
-            let p = picture_path(url, &base)?;
+            let p = picture_path(url, &base).filter(|_| draw)?;
             let (_, w, h) = pics.entry(p.clone()).or_insert_with(|| preview::png(&p)).as_ref()?;
             Some(fit_cells(*w, *h, avail, cw, ch, PICTURE_ROWS))
         };
-        let (lines, placed) = markdown::render_with_images(&text, width as usize, &mut size);
-        let placed = placed.into_iter().filter_map(|pl| picture_path(&pl.url, &base).map(|p| (pl, p))).collect();
-        (lines, placed)
+        markdown::render_with_images(&text, width as usize, &mut size)
     }
 
     fn flash(&mut self, s: impl Into<String>) {
@@ -774,7 +806,8 @@ impl App {
             Mode::View { path, .. } => {
                 let (pic, p, page) = (preview::is_image(path), path.clone(), self.view_rows.saturating_sub(1).max(1) as isize);
                 match (ch, combo) {
-                    (Some('q'), _) | (_, key!(esc) | key!(left) | key!(backspace)) => self.close_view(),
+                    (Some('q'), _) => self.close_view(),
+                    (_, key!(esc) | key!(left) | key!(backspace)) => self.view_back(),
                     (Some('o'), _) => {
                         self.close_view();
                         self.open(p, false);
@@ -1118,12 +1151,102 @@ impl App {
         }
         self.view_lines = None;
         self.doc_pics.clear();
+        self.view_back.clear();
         self.mode = Mode::View { path, scroll: 0 };
+    }
+
+    /// Back to the document a link was followed from, or out of the viewer if there's none.
+    fn view_back(&mut self) {
+        match self.view_back.pop() {
+            Some((path, scroll)) => self.show_doc(path, scroll),
+            None => self.close_view(),
+        }
+    }
+
+    /// Switches the viewer to another file, laid out afresh.
+    fn show_doc(&mut self, path: PathBuf, scroll: usize) {
+        self.view_lines = None;
+        self.doc_pics.clear();
+        self.view_hover = None;
+        self.mode = Mode::View { path, scroll };
+    }
+
+    /// Follows a link clicked in the markdown being read: #heading scrolls there, a file opens in
+    /// the viewer (back comes back) or its app, a folder closes the viewer and goes in, and
+    /// anything on the web goes to the browser.
+    fn follow(&mut self, url: &str) {
+        let Mode::View { path, scroll } = &self.mode else { return };
+        let (here, scroll) = (path.clone(), *scroll);
+        let url = url.trim();
+        if let Some(anchor) = url.strip_prefix('#') {
+            return self.goto_anchor(anchor);
+        }
+        if url.contains("://") && !url.starts_with("file://") || url.starts_with("mailto:") {
+            let mut c = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+            c.arg(url);
+            return match detach(c) {
+                Ok(()) => self.flash(format!("opened {}", fit(url, 50).trim_end())),
+                Err(e) => self.flash(format!("couldn't open the link: {e}")),
+            };
+        }
+        let base = here.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let Some(target) = local_path(url, &base) else { return self.flash(format!("{} isn't there", fit(url, 50).trim_end())) };
+        let anchor = url.split_once('#').map(|(_, a)| a.to_string()).filter(|a| !a.is_empty());
+        if target == here {
+            if let Some(a) = anchor {
+                self.goto_anchor(&a);
+            }
+        } else if target.is_dir() {
+            self.close_view();
+            self.go(target, None, true);
+        } else if viewable(&target, fs::metadata(&target).map_or(0, |m| m.len())) {
+            self.view_back.push((here, scroll));
+            self.show_doc(target, 0);
+            self.view_goto = anchor;
+        } else {
+            self.open(target, false);
+        }
+    }
+
+    /// Scrolls to a heading by its anchor (once the document is laid out, if it isn't yet).
+    fn goto_anchor(&mut self, anchor: &str) {
+        let line = self.view_anchors.iter().find(|(a, _)| a == anchor).map(|(_, l)| *l);
+        match (line, &mut self.mode) {
+            (Some(l), Mode::View { scroll, .. }) if self.view_lines.is_some() => *scroll = l,
+            _ if self.view_lines.is_none() => self.view_goto = Some(anchor.to_string()),
+            _ => self.flash(format!("no heading #{anchor} here")),
+        }
+    }
+
+    fn view_button(&mut self, b: ViewBtn) {
+        let page = self.view_rows.saturating_sub(1).max(1) as isize;
+        let path = match &self.mode {
+            Mode::View { path, .. } => path.clone(),
+            _ => return,
+        };
+        match b {
+            ViewBtn::Up => self.view_scroll(-1),
+            ViewBtn::Down => self.view_scroll(1),
+            ViewBtn::PageUp => self.view_scroll(-page),
+            ViewBtn::PageDown => self.view_scroll(page),
+            ViewBtn::Prev => self.view_step(false),
+            ViewBtn::Next => self.view_step(true),
+            ViewBtn::Open => {
+                self.close_view();
+                self.open(path, false);
+            }
+            ViewBtn::Back => self.view_back(),
+        }
     }
 
     fn close_view(&mut self) {
         self.mode = Mode::Browse;
         self.view_lines = None;
+        self.view_back.clear();
+        self.view_goto = None;
+        self.view_hover = None;
+        self.scrollbar = None;
+        self.dragging = false;
         self.doc_pics.clear();
         self.pics.clear();
         if std::mem::take(&mut self.view_from_inline) {
@@ -1180,12 +1303,31 @@ impl App {
         }
         if let Mode::View { path, .. } = &self.mode {
             let pic = preview::is_image(path);
+            let button = self.view_buttons.iter().find(|(a, b, _)| m.row == self.view_foot && (*a..*b).contains(&m.column)).map(|t| t.2);
+            let on_bar = self.scrollbar.filter(|&(x, y, rows, _)| m.column + 1 >= x && m.column <= x + 1 && m.row >= y && usize::from(m.row - y) < rows);
+            let link = self.link_at(m.column, m.row).map(|l| (l.id, l.url.clone()));
+            let r = self.view_area;
+            let on_pic = pic && m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
             match m.kind {
+                MouseEventKind::Moved => {
+                    self.view_btn_hover = button;
+                    self.view_hover = link.map(|l| l.0);
+                }
                 MouseEventKind::ScrollDown if pic => self.view_step(true),
                 MouseEventKind::ScrollUp if pic => self.view_step(false),
                 MouseEventKind::ScrollDown => self.view_scroll(1),
                 MouseEventKind::ScrollUp => self.view_scroll(-1),
-                MouseEventKind::Down(MouseButton::X1) => self.close_view(),
+                MouseEventKind::Down(MouseButton::Left) if button.is_some() => self.view_button(button.unwrap()),
+                MouseEventKind::Down(MouseButton::Left) if on_bar.is_some() => {
+                    self.dragging = true;
+                    self.drag_to(m.row);
+                }
+                MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.drag_to(m.row),
+                MouseEventKind::Up(_) => self.dragging = false,
+                MouseEventKind::Down(MouseButton::Left) if link.is_some() => self.follow(&link.unwrap().1),
+                // the left half of a picture goes back one, the right half on one
+                MouseEventKind::Down(MouseButton::Left) if on_pic => self.view_step(m.column >= r.x + r.width / 2),
+                MouseEventKind::Down(MouseButton::Right | MouseButton::X1) => self.view_back(),
                 _ => {}
             }
             return;
@@ -1253,6 +1395,25 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The link drawn at this cell of the viewer, if there is one.
+    fn link_at(&self, col: u16, row: u16) -> Option<&markdown::Link> {
+        let Mode::View { scroll, .. } = &self.mode else { return None };
+        let r = self.doc_rect;
+        if col < r.x || row < r.y || row >= r.y + r.height {
+            return None;
+        }
+        let (line, x) = (scroll + usize::from(row - r.y), col - r.x);
+        self.view_links.iter().find(|l| l.line == line && (l.x0..l.x1).contains(&x))
+    }
+
+    /// Moves the document so the scrollbar's thumb is centred on this row.
+    fn drag_to(&mut self, row: u16) {
+        let Some((_, top, rows, len)) = self.scrollbar else { return };
+        if let Mode::View { scroll, .. } = &mut self.mode {
+            *scroll = scroll_for(usize::from(row.saturating_sub(top)), rows, len);
         }
     }
 
@@ -1567,26 +1728,59 @@ impl App {
                     format!("{size}{at} ")
                 }
             };
-            (info, "→ n next  ·  p previous  ·  o opens it in an app  ·  esc back")
+            (info, vec![("← p previous", ViewBtn::Prev), ("→ n next", ViewBtn::Next), ("o opens it in an app", ViewBtn::Open), ("esc back", ViewBtn::Back)])
         } else {
             let w = body.width.min(100);
             let text = Rect { x: body.x + (body.width - w) / 2, width: w, ..body };
             if self.view_lines.as_ref().is_none_or(|(p, lw, _)| *p != path || *lw != w) {
-                let (lines, pics) = if is_markdown(&path) && preview::can_draw_images() {
+                let page = if is_markdown(&path) {
                     self.markdown_with_pictures(&path, w)
                 } else {
-                    (doc_lines(&path, w), Vec::new())
+                    markdown::Page { lines: doc_lines(&path, w), ..Default::default() }
                 };
-                self.doc_pics = pics;
-                self.view_lines = Some((path.clone(), w, lines));
+                let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+                self.doc_pics = page.placed.into_iter().filter_map(|pl| picture_path(&pl.url, &base).map(|p| (pl, p))).collect();
+                self.view_links = page.links;
+                self.view_anchors = page.anchors;
+                self.view_lines = Some((path.clone(), w, page.lines));
+                if let Some(a) = self.view_goto.take() {
+                    match self.view_anchors.iter().find(|(x, _)| *x == a) {
+                        Some((_, l)) => scroll = *l,
+                        None => self.flash(format!("no heading #{a} there")),
+                    }
+                }
             }
             self.doc_rect = Rect { height: rows as u16, ..text };
             let lines = self.view_lines.as_ref().map_or(&[][..], |(_, _, l)| &l[..]);
             let len = lines.len();
             scroll = scroll.min(len.saturating_sub(rows));
             f.render_widget(Paragraph::new(lines[scroll..(scroll + rows).min(len)].to_vec()), text);
+            // the link under the pointer lights up, all of its pieces
+            if let Some(id) = self.view_hover {
+                let buf = f.buffer_mut();
+                for l in self.view_links.iter().filter(|l| l.id == id && l.line >= scroll && l.line < scroll + rows) {
+                    for x in l.x0..l.x1.min(text.width) {
+                        buf[(text.x + x, text.y + (l.line - scroll) as u16)].set_style(Style::new().fg(pal::TEXT).bg(pal::SEL).add_modifier(Modifier::BOLD));
+                    }
+                }
+            }
+            // a scrollbar at the right edge when it doesn't all fit: click or drag it
+            self.scrollbar = None;
+            if len > rows {
+                let x = area.x + area.width.saturating_sub(2);
+                let (from, size) = thumb(rows, len, scroll);
+                let buf = f.buffer_mut();
+                for i in 0..rows {
+                    let on = i >= from && i < from + size;
+                    let cell = &mut buf[(x, body.y + i as u16)];
+                    cell.set_symbol(if on { "┃" } else { "│" });
+                    cell.set_style(Style::new().fg(if on || self.dragging { pal::DIR } else { pal::FAINT }));
+                }
+                self.scrollbar = Some((x, body.y, rows, len));
+            }
             let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} lines") };
-            (format!("{at}  ·  {size} "), "↑ ↓ scroll  ·  space or pgdn a page  ·  o opens it in an app  ·  esc back")
+            let back = if self.view_back.is_empty() { "esc back" } else { "esc back a page" };
+            (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)])
         };
         if let Mode::View { scroll: s, .. } = &mut self.mode {
             *s = scroll;
@@ -1602,7 +1796,24 @@ impl App {
         f.render_widget(Paragraph::new(left), Rect { width: head.width.saturating_sub(rw + 1), ..head });
         f.render_widget(Paragraph::new(right), Rect { x: head.x + head.width.saturating_sub(rw), width: rw.min(head.width), ..head });
         f.render_widget(Paragraph::new("─".repeat(rule.width as usize).fg(pal::FAINT)), rule);
-        f.render_widget(Paragraph::new(Line::from(format!("    {keys}").fg(pal::FAINT))), foot);
+        // the footer's keys are buttons too
+        let mut spans = vec![Span::raw("    ")];
+        let mut x = foot.x + 4;
+        self.view_buttons.clear();
+        self.view_foot = foot.y;
+        for (i, (label, b)) in keys.into_iter().enumerate() {
+            if i > 0 {
+                let sep = if matches!(b, ViewBtn::Down | ViewBtn::PageDown) { " " } else { "  ·  " };
+                x += sep.width() as u16;
+                spans.push(sep.fg(pal::FAINT));
+            }
+            let w = label.width() as u16;
+            let st = if self.view_btn_hover == Some(b) { Style::new().fg(pal::TEXT).add_modifier(Modifier::UNDERLINED) } else { Style::new().fg(pal::DIM) };
+            spans.push(Span::styled(label, st));
+            self.view_buttons.push((x, x + w, b));
+            x += w;
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), foot);
     }
 
     /// The right-click menu, over the listing next to where the click was.
@@ -1929,6 +2140,7 @@ impl App {
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "o opens it in its app, esc back"),
+                    ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),
                     ("", "right-click: a menu for that row"),
                     ("", "click a crumb to go up to it"),
@@ -2750,6 +2962,13 @@ fn fit_cells(w: u32, h: u32, avail: usize, cw: f64, ch: f64, max_rows: u16) -> (
 /// The local picture a markdown image link in `base` points at, if it is one. Links to the web
 /// are left as their alt text.
 fn picture_path(url: &str, base: &Path) -> Option<PathBuf> {
+    local_path(url, base).filter(|p| p.is_file() && preview::is_image(p))
+}
+
+/// Where a link in a document points on this machine: relative to the document's folder,
+/// absolute, or file://, with %20 and the like decoded and any #anchor dropped. None for web
+/// links and for things that aren't there.
+fn local_path(url: &str, base: &Path) -> Option<PathBuf> {
     let url = url.trim();
     if url.is_empty() || url.contains("://") && !url.starts_with("file://") || url.starts_with("data:") {
         return None;
@@ -2772,7 +2991,29 @@ fn picture_path(url: &str, base: &Path) -> Option<PathBuf> {
     }
     let path = PathBuf::from(String::from_utf8(bytes).ok()?);
     let full = if path.is_absolute() { path } else { base.join(path) };
-    fs::canonicalize(full).ok().filter(|p| p.is_file() && preview::is_image(p))
+    fs::canonicalize(full).ok()
+}
+
+/// Where the scrollbar's thumb is, and how long it is, for `rows` of `len` lines scrolled down
+/// `scroll`.
+fn thumb(rows: usize, len: usize, scroll: usize) -> (usize, usize) {
+    if len <= rows {
+        return (0, rows);
+    }
+    let size = (rows * rows / len).clamp(1, rows);
+    let room = rows - size;
+    ((((scroll * room) as f64 / (len - rows) as f64).round() as usize).min(room), size)
+}
+
+/// How far down to scroll so the thumb is centred on row `y` of the scrollbar.
+fn scroll_for(y: usize, rows: usize, len: usize) -> usize {
+    if len <= rows {
+        return 0;
+    }
+    let size = (rows * rows / len).clamp(1, rows);
+    let room = (rows - size).max(1);
+    let top = y.saturating_sub(size / 2).min(room);
+    ((top as f64 * (len - rows) as f64 / room as f64).round() as usize).min(len - rows)
 }
 
 /// Which part of a picture `rows` tall at `line` shows with the page scrolled to `scroll` and
@@ -3039,6 +3280,35 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(exact_size(512), "512 bytes");
         assert_eq!(exact_size(4_404_019), "4.2M  ·  4,404,019 bytes");
+    }
+
+    #[test]
+    fn scrollbar_maths() {
+        assert_eq!(thumb(10, 5, 0), (0, 10));
+        assert_eq!(thumb(10, 100, 0), (0, 1));
+        assert_eq!(thumb(10, 100, 90), (9, 1));
+        assert_eq!(thumb(10, 20, 5), (3, 5)); // half the lines show, half way down
+        assert_eq!(scroll_for(0, 10, 100), 0);
+        assert_eq!(scroll_for(9, 10, 100), 90);
+        assert_eq!(scroll_for(99, 10, 100), 90);
+        // a click puts the thumb there, and the thumb drawn for that scroll is back under it
+        for y in 0..10 {
+            let s = scroll_for(y, 10, 100);
+            assert_eq!(thumb(10, 100, s).0, y);
+        }
+    }
+
+    #[test]
+    fn links_resolve_to_files_here() {
+        let root = std::env::temp_dir().join(format!("lealand-links-{}", std::process::id()));
+        fs::create_dir_all(root.join("docs dir")).unwrap();
+        fs::write(root.join("docs dir/b.md"), "# B\n").unwrap();
+        let canon = fs::canonicalize(root.join("docs dir/b.md")).unwrap();
+        assert_eq!(local_path("docs%20dir/b.md#b", &root), Some(canon.clone()));
+        assert_eq!(local_path(&format!("file://{}", canon.display()), Path::new("/")), Some(canon));
+        assert_eq!(local_path("https://example.com/b.md", &root), None);
+        assert_eq!(local_path("missing.md", &root), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

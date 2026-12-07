@@ -14,7 +14,7 @@ const CODE_BG: Color = Color::Rgb(0x1f, 0x26, 0x21);
 const INLINE_BG: Color = Color::Rgb(0x2a, 0x33, 0x2c);
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    render_with_images(text, width, &mut |_, _| None).0
+    render_with_images(text, width, &mut |_, _| None).lines
 }
 
 /// Asked a picture's size in cells, given its link and the columns there are; None to skip it.
@@ -30,10 +30,31 @@ pub struct Placed {
     pub rows: u16,
 }
 
+/// A piece of a link as laid out: on `line`, columns `x0` up to `x1`. A link wrapped over two
+/// lines is two pieces with the same `id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub id: usize,
+    pub line: usize,
+    pub x0: u16,
+    pub x1: u16,
+    pub url: String,
+}
+
+/// A laid-out page: its lines, where its pictures go, its links, and the line each heading
+/// starts on by its GitHub anchor (`#installing-it`).
+#[derive(Default)]
+pub struct Page {
+    pub lines: Vec<Line<'static>>,
+    pub placed: Vec<Placed>,
+    pub links: Vec<Link>,
+    pub anchors: Vec<(String, usize)>,
+}
+
 /// Like `render`, but a paragraph that is only pictures gets room for them: `size` is asked
 /// each picture's size in cells (given how many columns there are), and None leaves it as its
-/// alt text.
-pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> (Vec<Line<'static>>, Vec<Placed>) {
+/// alt text. Links and headings are kept track of, for clicking.
+pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> Page {
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -48,7 +69,23 @@ pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> (Vec<Li
     while r.out.last().is_some_and(|l| l.width() == 0) {
         r.out.pop();
     }
-    (r.out, r.placed)
+    let n = r.out.len();
+    r.links.retain(|l| l.line < n);
+    Page { lines: r.out, placed: r.placed, links: r.links, anchors: r.anchors }
+}
+
+/// A heading's anchor the way GitHub makes it: lowercase, spaces to dashes, other punctuation
+/// dropped.
+pub fn slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -70,9 +107,20 @@ struct R<'a> {
     table: Option<Vec<Vec<Vec<Span<'static>>>>>,
     in_meta: bool,
     link: bool,
+    inline_links: Vec<Option<usize>>, // which link each span of `inline` belongs to
+    urls: Vec<String>,                // every link so far, by id
+    links: Vec<Link>,
+    heading_text: String,
+    anchors: Vec<(String, usize)>,
 }
 
 impl R<'_> {
+    /// Adds to the paragraph being gathered, remembering the link it's part of.
+    fn push(&mut self, span: Span<'static>) {
+        self.inline.push(span);
+        self.inline_links.push(if self.link { Some(self.urls.len() - 1) } else { None });
+    }
+
     fn style(&self) -> Style {
         self.styles.iter().fold(Style::new().fg(pal::TEXT), |a, s| a.patch(*s))
     }
@@ -106,12 +154,15 @@ impl R<'_> {
             return;
         }
         let spans = std::mem::take(&mut self.inline);
+        let ids = std::mem::take(&mut self.inline_links);
         let first_prefix = self.prefix(true);
         let rest_prefix = self.prefix(false);
         let avail = self.width.saturating_sub(first_prefix.iter().map(|s| s.width()).sum::<usize>()).max(10);
         let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
         let mut used = 0;
-        for span in spans {
+        let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new(); // line, from, to, link
+        for (si, span) in spans.into_iter().enumerate() {
+            let id = ids.get(si).copied().flatten();
             for piece in split_keep_spaces(&span.content) {
                 let w = piece.width();
                 if piece == "\n" {
@@ -130,8 +181,22 @@ impl R<'_> {
                     continue;
                 }
                 lines.last_mut().unwrap().push(Span::styled(piece.to_string(), span.style));
+                if let Some(id) = id {
+                    let li = lines.len() - 1;
+                    // runs on from the last piece of the same link on this line, spaces and all
+                    match pieces.last_mut() {
+                        Some(p) if p.0 == li && p.3 == id && p.2 == used => p.2 = used + w,
+                        _ => pieces.push((li, used, used + w, id)),
+                    }
+                }
                 used += w;
             }
+        }
+        let start = self.out.len();
+        let pw = |i: usize| if i == 0 { &first_prefix } else { &rest_prefix }.iter().map(|s| s.width()).sum::<usize>();
+        for (li, from, to, id) in pieces {
+            let x = pw(li);
+            self.links.push(Link { id, line: start + li, x0: (x + from) as u16, x1: (x + to) as u16, url: self.urls[id].clone() });
         }
         for (i, l) in lines.into_iter().enumerate() {
             let mut all = if i == 0 { first_prefix.clone() } else { rest_prefix.clone() };
@@ -151,6 +216,9 @@ impl R<'_> {
         if self.in_image == 0 && !s.trim().is_empty() {
             self.para_text = true;
         }
+        if self.heading.is_some() {
+            self.heading_text.push_str(s);
+        }
         let st = self.style();
         if let Some(t) = &mut self.table {
             if let Some(cell) = t.last_mut().and_then(|r| r.last_mut()) {
@@ -158,7 +226,7 @@ impl R<'_> {
             }
             return;
         }
-        self.inline.push(Span::styled(s.to_string(), st));
+        self.push(Span::styled(s.to_string(), st));
     }
 
     fn event(&mut self, ev: Event) {
@@ -176,11 +244,16 @@ impl R<'_> {
                             cell.push(span);
                         }
                     }
-                    None => self.inline.push(span),
+                    None => {
+                        if self.heading.is_some() {
+                            self.heading_text.push_str(&t);
+                        }
+                        self.push(span)
+                    }
                 }
             }
             Event::SoftBreak => self.text(" "),
-            Event::HardBreak => self.inline.push(Span::raw("\n")),
+            Event::HardBreak => self.push(Span::raw("\n")),
             Event::Rule => {
                 self.flush();
                 self.blank();
@@ -190,7 +263,7 @@ impl R<'_> {
             Event::TaskListMarker(done) => {
                 self.bullet = Some(if done { "✔".into() } else { "☐".into() });
             }
-            Event::FootnoteReference(n) => self.inline.push(Span::styled(format!("[{n}]"), Style::new().fg(pal::LINK))),
+            Event::FootnoteReference(n) => self.push(Span::styled(format!("[{n}]"), Style::new().fg(pal::LINK))),
             Event::Html(h) | Event::InlineHtml(h) => {
                 // keep the words of simple HTML, drop the tags
                 let mut text = String::new();
@@ -222,6 +295,7 @@ impl R<'_> {
                 self.flush();
                 self.blank();
                 self.heading = Some(level);
+                self.heading_text.clear();
                 let st = match level {
                     HeadingLevel::H1 => Style::new().fg(pal::TEXT).add_modifier(Modifier::BOLD),
                     HeadingLevel::H2 => Style::new().fg(pal::TEXT).add_modifier(Modifier::BOLD),
@@ -281,14 +355,15 @@ impl R<'_> {
             Tag::Emphasis => self.styles.push(Style::new().add_modifier(Modifier::ITALIC)),
             Tag::Strong => self.styles.push(Style::new().add_modifier(Modifier::BOLD)),
             Tag::Strikethrough => self.styles.push(Style::new().add_modifier(Modifier::CROSSED_OUT).fg(pal::DIM)),
-            Tag::Link { .. } => {
+            Tag::Link { dest_url, .. } => {
                 self.link = true;
+                self.urls.push(dest_url.into_string());
                 self.styles.push(Style::new().fg(pal::LINK).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => {
                 self.para_images.push(dest_url.into_string());
                 self.in_image += 1;
-                self.inline.push(Span::styled("\u{f03e} ", Style::new().fg(pal::LILAC)));
+                self.push(Span::styled("\u{f03e} ", Style::new().fg(pal::LILAC)));
                 self.styles.push(Style::new().fg(pal::LILAC).add_modifier(Modifier::ITALIC));
             }
             Tag::Table(_) => {
@@ -322,6 +397,11 @@ impl R<'_> {
                 }
             }
             TagEnd::Heading(level) => {
+                // GitHub numbers repeats: #usage, #usage-1, #usage-2
+                let base = slug(&self.heading_text);
+                let n = self.anchors.iter().filter(|(a, _)| *a == base || a.strip_prefix(&format!("{base}-")).is_some_and(|r| r.parse::<u32>().is_ok())).count();
+                let anchor = if n == 0 { base } else { format!("{base}-{n}") };
+                self.anchors.push((anchor, self.out.len()));
                 self.flush();
                 self.styles.pop();
                 self.heading = None;
@@ -388,6 +468,7 @@ impl R<'_> {
         let urls = std::mem::take(&mut self.para_images);
         let Some(sizes) = urls.iter().map(|u| size(u, avail)).collect::<Option<Vec<_>>>() else { return false };
         self.inline.clear();
+        self.inline_links.clear();
         self.bullet = None;
         for (url, (cols, rows)) in urls.into_iter().zip(sizes) {
             self.placed.push(Placed { line: self.out.len(), col: indent as u16, url, cols, rows });
@@ -501,7 +582,8 @@ mod tests {
     fn pictures_get_room() {
         let md = "Before.\n\n![a](a.png)\n\nText with ![b](b.png) in it.\n\n![web](https://x/y.png)\n";
         let size = &mut |url: &str, _: usize| (!url.contains("://")).then_some((5, 3));
-        let (lines, placed) = super::render_with_images(md, 40, size);
+        let page = super::render_with_images(md, 40, size);
+        let (lines, placed) = (page.lines, page.placed);
         // only the paragraph that is just a local picture gets room; the others keep their alt text
         assert_eq!(placed.len(), 1);
         let p = &placed[0];
@@ -513,6 +595,28 @@ mod tests {
         assert!(lines.iter().any(|l| text(l).contains("web")));
         // the plain render has no room for pictures
         assert_eq!(super::render(md, 40).len(), lines.len() - 2);
+    }
+
+    #[test]
+    fn links_are_where_they_are_drawn() {
+        let md = "# Big Title!\n\nsee [the other page](other.md) and then [a long link that wraps](#big-title) ok\n\n## Usage\n\n## Usage\n";
+        let page = super::render_with_images(md, 40, &mut |_, _| None);
+        let text = |l: &ratatui::text::Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        for l in &page.links {
+            let line = text(&page.lines[l.line]);
+            let drawn: String = line.chars().skip(l.x0 as usize).take((l.x1 - l.x0) as usize).collect();
+            assert!(!drawn.trim().is_empty() && !drawn.starts_with(' '), "{l:?} on {line:?}");
+        }
+        assert_eq!(page.links[0].url, "other.md");
+        assert_eq!(text(&page.lines[page.links[0].line]).chars().skip(page.links[0].x0 as usize).take(14).collect::<String>(), "the other page");
+        // the second link wraps onto two lines, both pieces the same link
+        let wrapped: Vec<_> = page.links.iter().filter(|l| l.url == "#big-title").collect();
+        assert_eq!(wrapped.len(), 2, "{:?} {:?}", page.links, page.lines.iter().map(text).collect::<Vec<_>>());
+        assert!(wrapped[0].line + 1 == wrapped[1].line && wrapped[0].id == wrapped[1].id);
+        let anchors: Vec<&str> = page.anchors.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(anchors, ["big-title", "usage", "usage-1"]);
+        assert!(text(&page.lines[page.anchors[1].1]).contains("Usage"));
+        assert_eq!(super::slug("Install & run `ll`"), "install--run-ll");
     }
 
     #[test]
