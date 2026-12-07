@@ -539,6 +539,11 @@ impl App {
         None
     }
 
+    /// The folder totals already worked out, to carry over when the listing is read again.
+    fn known_sizes(&self) -> Vec<(PathBuf, Option<(u64, u64)>)> {
+        self.sizes.iter().filter(|(_, n)| n.is_some()).map(|(p, n)| (p.clone(), *n)).collect()
+    }
+
     /// Takes in finished walks and starts queued ones, four at a time.
     fn pump_sizes(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1126,9 +1131,10 @@ impl App {
         if let Err(e) = fs::rename(from, &dest) {
             return self.flash(format!("couldn't rename it: {}", e.kind()));
         }
-        let back = self.back.clone();
+        let (back, sizes) = (self.back.clone(), self.known_sizes());
         self.go(self.dir.clone(), Some(to.to_string()), false);
         self.back = back;
+        self.sizes.extend(sizes);
     }
 
     /// Puts the full path on the clipboard.
@@ -1242,6 +1248,8 @@ impl App {
         self.view_back.clear();
         self.view_goto = None;
         self.view_hover = None;
+        self.view_links.clear();
+        self.doc_rect = Rect::default();
         self.scrollbar = None;
         self.dragging = false;
         self.doc_pics.clear();
@@ -1590,9 +1598,11 @@ impl App {
             self.flash(format!("couldn't trash it: {why}"));
             return false;
         }
-        let (sel, back) = (self.sel, self.back.clone());
+        let (sel, back, sizes) = (self.sel, self.back.clone(), self.known_sizes());
         self.go(self.dir.clone(), None, false);
         self.back = back;
+        self.sizes.extend(sizes);
+        self.sizes.remove(&path);
         self.sel = sel.min(self.entries.len().saturating_sub(1));
         true
     }
@@ -1725,6 +1735,10 @@ impl App {
         let size = human(fs::metadata(&path).map_or(0, |m| m.len()));
         let (info, keys) = if preview::is_image(&path) {
             self.view_area = body;
+            // a picture has no links or scrollbar; forget the last document's
+            self.view_links.clear();
+            self.scrollbar = None;
+            self.doc_rect = Rect::default();
             if self.image.as_ref().is_none_or(|i| i.0 != path) {
                 self.image = preview::png(&path).map(|(png, w, h)| (path.clone(), png, w, h));
             }
@@ -2558,6 +2572,9 @@ fn exact_size(n: u64) -> String {
 /// filesystems mounted inside aren't entered (so / doesn't walk /proc or network shares).
 /// Gives up, with None, as soon as `stop` says so.
 fn tree_size(root: &Path, stop: impl Fn() -> bool) -> Option<(u64, u64)> {
+    if virtual_fs(root) {
+        return None; // /proc and /sys "hold" terabytes that aren't there
+    }
     let dev = fs::metadata(root).ok()?.dev();
     let (mut bytes, mut files, mut stack) = (0u64, 0u64, vec![root.to_path_buf()]);
     while let Some(dir) = stack.pop() {
@@ -2578,6 +2595,27 @@ fn tree_size(root: &Path, stop: impl Fn() -> bool) -> Option<(u64, u64)> {
         }
     }
     Some((bytes, files))
+}
+
+/// Whether a folder is on a filesystem the kernel makes up (proc, sysfs, cgroups, devfs…),
+/// whose sizes mean nothing.
+fn virtual_fs(p: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // proc, sysfs, devtmpfs/devpts, debugfs, tracefs, securityfs, cgroup2, cgroup, bpf, pstore, efivarfs, configfs, fusectl
+        const KINDS: [i64; 13] = [0x9fa0, 0x6265_6572, 0x1cd1, 0x6462_6720, 0x7472_6163, 0x7363_6673, 0x6367_7270, 0x0027_e0eb, 0xcafe_4a11, 0x6165_676c, 0xde5e_81e4, 0x6265_6570, 0x6573_5543];
+        KINDS.contains(&(st.f_type as i64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().into_owned();
+        matches!(name.as_str(), "devfs" | "autofs" | "nullfs")
+    }
 }
 
 fn thousands(n: usize) -> String {
@@ -2730,7 +2768,7 @@ fn load_chords() -> (Vec<Chord>, Option<String>) {
             "mkdir-exit" => Action::Mkdir(Some(rest)),
             "trash" => Action::Trash,
             "exit" => Action::Exit(rest),
-            "spawn" => Action::Spawn(rest),
+            "spawn" => Action::Spawn(config::native_command(&rest)),
             "none" => continue,
             _ => {
                 err = Some(format!("lealand.csv: {keys} has an action I don't know, {kind:?}"));
@@ -2758,7 +2796,7 @@ fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
                 mtime: meta.modified().ok(),
                 mode: meta.mode(),
                 uid: meta.uid(),
-                exec: !meta.is_dir() && meta.mode() & 0o111 != 0 && platform::runnable(&path),
+                exec: meta.is_file() && meta.mode() & 0o111 != 0 && platform::runnable(&path),
                 name,
                 path,
                 link,

@@ -22,6 +22,18 @@ pub const SKIP: [&str; 11] = ["node_modules", "target", "__pycache__", "venv", "
 /// On a Mac the / index also skips ~/Library (huge, and all app data) and the like.
 const SKIP_MAC: [&str; 4] = ["Library", "Applications", "Pictures/Photos Library.photoslibrary", "Music/Music"];
 
+/// A chord's command as this system runs it: on a Mac, the Linux defaults (from a lealand.csv
+/// written on Linux, or carried over) become the Mac ones.
+pub fn native_command(cmd: &str) -> String {
+    if cfg!(target_os = "macos") {
+        let linux = [("dolphin .", "open ."), (r#"ghostty +new-tab --working-directory="$PWD""#, r#"open -na Ghostty --args --working-directory="$PWD""#)];
+        if let Some((_, mac)) = linux.iter().find(|(l, _)| *l == cmd) {
+            return mac.to_string();
+        }
+    }
+    cmd.to_string()
+}
+
 /// The folders the / index skips unless lealand.toml says otherwise.
 pub fn skip_defaults() -> Vec<&'static str> {
     let mut v = SKIP.to_vec();
@@ -137,6 +149,12 @@ pub fn load() -> (Config, Option<String>) {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_else(|| skip_defaults().into_iter().map(String::from).collect());
+    // a lealand.toml first written on Linux still has its list; on a Mac, add the Mac ones
+    let skip: Vec<String> = if cfg!(target_os = "macos") && skip == SKIP.map(String::from) {
+        skip_defaults().into_iter().map(String::from).collect()
+    } else {
+        skip
+    };
     let openers = d
         .get("openers")
         .and_then(|t| t.as_table())

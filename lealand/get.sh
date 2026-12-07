@@ -48,7 +48,7 @@ main() {
         bash) rc=$HOME/.bashrc ;;
         *) rc=$HOME/.zshrc; shell=zsh ;;
     esac
-    if grep -q '_ll_visit\|# >>> lealand' "$rc" 2>/dev/null; then
+    if grep -qE '_ll_visit|# >>> lealand' "$rc" 2>/dev/null; then
         ok "the ll function is already in $rc"
     else
         block "$shell" >>"$rc"

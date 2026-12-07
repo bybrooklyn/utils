@@ -11,7 +11,7 @@ Typing two letters quickly runs something: `cl` opens Claude Code where you are,
 
 <img alt="ll in ~/utils, with lealand/ selected" src="logo/screenshot.png" width="600">
 
-The listing is only as wide as its longest name. The last column is empty unless something is unusual about the file for the folder it is in: `exec`, `private` (only you can read it), `read-only` in a folder you can write to, `world-writable`, a broken link, or an owner that is neither you nor the folder's owner. The letter before it is git status. Dotfiles are shown, dimmed, after everything else.
+The listing is only as wide as its longest name. The last column is empty unless something is unusual about the file for the folder it is in: `exec`, `private` (only you can read it), `read-only` in a folder you can write to, `world-writable`, a broken link, or an owner that is neither you nor the folder's owner. The letter before it is git status. Dotfiles are shown, dimmed, after everything else. Folders show their total size, worked out in the background (the item count shows until it's known, and for /proc and the like, whose sizes aren't real). The footer starts with the item under the cursor: a file's exact size in bytes, or a folder's total and how many files it holds.
 
 ## Keys
 
