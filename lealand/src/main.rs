@@ -104,6 +104,18 @@ struct PicView {
     drag: Option<(u16, u16, (f64, f64))>, // where a drag to pan started, and the middle then
 }
 
+/// Text being selected in the viewer, from where the press was to the cell under the pointer,
+/// each as a row of the document and a column of it.
+struct DocSel {
+    anchor: (usize, u16),
+    head: (usize, u16),
+    held: bool,           // the button is still down
+    moved: bool,          // it went anywhere: a press and release in one place is a click
+    link: Option<String>, // the link pressed on, followed if it was only a click
+    edge: i8,             // -1 or 1 while dragged above or below the text, which scrolls it
+    edge_at: Instant,
+}
+
 /// A picture placed on screen: the id it was sent as, and where.
 #[derive(Clone, PartialEq)]
 struct Shown {
@@ -198,6 +210,8 @@ struct App {
     code_src: Option<(PathBuf, Vec<Line<'static>>, String)>, // a text file read for the viewer, and what it is
     code_rx: Option<mpsc::Receiver<(PathBuf, Option<Vec<Line<'static>>>)>>, // its colours, from bat
     view_hover_row: Option<usize>, // the row under the pointer
+    view_sel: Option<DocSel>, // text selected with the mouse
+    view_click: Option<(Instant, u16, u16, u8)>, // the last press, for double and triple clicks
     view_rows: usize,
     view_area: Rect, // where the viewer draws a picture
     view_links: Vec<markdown::Link>, // the links in the markdown being read, where they're drawn
@@ -491,6 +505,8 @@ impl App {
             code_src: None,
             code_rx: None,
             view_hover_row: None,
+            view_sel: None,
+            view_click: None,
             view_rows: 1,
             view_area: Rect::default(),
             view_links: Vec::new(),
@@ -582,6 +598,7 @@ impl App {
             || self.pictures.busy()
             || self.web.busy()
             || self.relayout_at.is_some()
+            || self.view_sel.as_ref().is_some_and(|s| s.held && s.edge != 0)
             || self.animating()
             || !self.walking.is_empty()
             || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
@@ -847,6 +864,7 @@ impl App {
         self.pictures.pump();
         self.animate();
         self.pump_web();
+        self.sel_edge();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
                 Ok((dir, map)) if dir == self.dir => {
@@ -1035,6 +1053,10 @@ impl App {
         self.cascade = None;
         let combo = KeyCombination::from(k);
         if combo == key!(ctrl - c) {
+            // in the viewer with text selected, it copies, the way it does everywhere else
+            if matches!(self.mode, Mode::View { .. }) && self.view_sel.is_some() {
+                return self.copy_selection();
+            }
             self.done = true;
             return;
         }
@@ -1062,6 +1084,8 @@ impl App {
                         self.pic_view.paused = !self.pic_view.paused;
                         self.pic_view.next = None;
                     }
+                    (_, key!(esc)) if self.view_sel.is_some() => self.view_sel = None,
+                    (Some('y'), _) if self.view_sel.is_some() => self.copy_selection(),
                     (_, key!(esc) | key!(left) | key!(backspace)) => self.view_back(),
                     (Some('o'), _) => {
                         self.close_view();
@@ -1530,6 +1554,7 @@ impl App {
 
     fn close_view(&mut self) {
         self.mode = Mode::Browse;
+        self.view_sel = None;
         self.code_src = None;
         self.code_rx = None;
         self.view_info.clear();
@@ -1738,9 +1763,14 @@ impl App {
                 // zoomed in, dragging moves the picture under the pointer
                 MouseEventKind::Down(MouseButton::Left) if on_pic && self.pic_view.zoom.is_some() => self.pic_view.drag = Some((m.column, m.row, self.pic_view.center)),
                 MouseEventKind::Drag(MouseButton::Left) if self.pic_view.drag.is_some() => self.drag_picture(m.column, m.row),
+                // text: a press starts a selection (two picks a word, three a line), a drag
+                // grows it, and letting go copies it; a press and release on a link follows it
+                MouseEventKind::Down(MouseButton::Left) if !pic && self.doc_cell(m.column, m.row).is_some() => self.sel_press(m.column, m.row, link.map(|l| l.1)),
+                MouseEventKind::Drag(MouseButton::Left) if self.view_sel.as_ref().is_some_and(|s| s.held) => self.sel_drag(m.column, m.row),
                 MouseEventKind::Up(_) => {
                     self.dragging = false;
                     self.pic_view.drag = None;
+                    self.sel_release();
                 }
                 MouseEventKind::Down(MouseButton::Left) if link.is_some() => self.follow(&link.unwrap().1),
                 // the left half of a picture goes back one, the right half on one
@@ -1813,6 +1843,134 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The row of the document and its column at this cell of the viewer, when it's on the text.
+    fn doc_cell(&self, col: u16, row: u16) -> Option<(usize, u16)> {
+        let r = self.doc_rect;
+        let len = self.view_lines.as_ref().map_or(0, |l| l.2.len());
+        let at = self.doc_row(col, row).filter(|&i| i < len)?;
+        Some((at, col - r.x))
+    }
+
+    fn sel_press(&mut self, col: u16, row: u16, link: Option<String>) {
+        let Some((r, c)) = self.doc_cell(col, row) else { return };
+        let count = match self.view_click {
+            Some((t, x, y, n)) if t.elapsed() < Duration::from_millis(400) && (x, y) == (col, row) => n % 3 + 1,
+            _ => 1,
+        };
+        self.view_click = Some((Instant::now(), col, row, count));
+        let lines = self.view_lines.as_ref().map_or(&[][..], |l| &l.2[..]);
+        let (anchor, head) = match count {
+            2 => {
+                let (a, b) = code::word_at(&lines[r], c);
+                ((r, a), (r, b.saturating_sub(1)))
+            }
+            3 => {
+                // the whole line, wrapped rows and all
+                let info = &self.view_info;
+                let mut top = r;
+                while top > 0 && info.get(top).is_some_and(|i| i.soft) {
+                    top -= 1;
+                }
+                let mut end = r;
+                while info.get(end + 1).is_some_and(|i| i.soft) {
+                    end += 1;
+                }
+                ((top, 0), (end, u16::MAX - 1))
+            }
+            _ => ((r, c), (r, c)),
+        };
+        let moved = count > 1;
+        self.view_sel = Some(DocSel { anchor, head, held: true, moved, link: link.filter(|_| !moved), edge: 0, edge_at: Instant::now() });
+    }
+
+    fn sel_drag(&mut self, col: u16, row: u16) {
+        let Mode::View { scroll, .. } = &self.mode else { return };
+        let (scroll, r) = (*scroll, self.doc_rect);
+        let len = self.view_lines.as_ref().map_or(0, |l| l.2.len());
+        let Some(s) = &mut self.view_sel else { return };
+        // past the top or bottom of the text, it scrolls (in tick) for as long as it's held there
+        s.edge = if row < r.y {
+            -1
+        } else if row >= r.y + r.height {
+            1
+        } else {
+            0
+        };
+        let y = row.clamp(r.y, (r.y + r.height).saturating_sub(1)) - r.y;
+        let x = col.clamp(r.x, (r.x + r.width).saturating_sub(1)) - r.x;
+        let head = ((scroll + y as usize).min(len.saturating_sub(1)), x);
+        if head != s.head {
+            s.head = head;
+            s.moved = true;
+            s.link = None;
+        }
+    }
+
+    fn sel_release(&mut self) {
+        let Some(s) = &mut self.view_sel else { return };
+        if !s.held {
+            return;
+        }
+        s.held = false;
+        s.edge = 0;
+        if !s.moved {
+            let link = s.link.take();
+            self.view_sel = None;
+            if let Some(url) = link {
+                self.follow(&url);
+            }
+            return;
+        }
+        self.copy_selection();
+    }
+
+    /// Scrolls while a selection is dragged past the top or bottom of the text.
+    fn sel_edge(&mut self) {
+        let rows = self.view_rows;
+        let Some(s) = &mut self.view_sel else { return };
+        if !s.held || s.edge == 0 || s.edge_at.elapsed() < Duration::from_millis(50) {
+            return;
+        }
+        s.edge_at = Instant::now();
+        let edge = s.edge as isize;
+        self.view_scroll(edge);
+        let (Mode::View { scroll, .. }, Some(s)) = (&self.mode, &mut self.view_sel) else { return };
+        let len = self.view_lines.as_ref().map_or(0, |l| l.2.len());
+        s.head.0 = if edge < 0 { *scroll } else { (*scroll + rows).saturating_sub(1).min(len.saturating_sub(1)) };
+        s.moved = true;
+    }
+
+    /// The selected text, in order, without gutters, bullets or bars; rows that wrap are joined.
+    fn selection_text(&self) -> String {
+        let (Some(s), Some((path, _, lines))) = (&self.view_sel, &self.view_lines) else { return String::new() };
+        let (a, b) = if s.anchor <= s.head { (s.anchor, s.head) } else { (s.head, s.anchor) };
+        // markdown wraps at a space, which goes back in; code wraps anywhere
+        let join = if is_markdown(path) { " " } else { "" };
+        code::selected_text(lines, &self.view_info, a, (b.0, b.1.saturating_add(1)), join)
+    }
+
+    /// Puts the selection on the clipboard: wl-copy, xclip or pbcopy, or the terminal itself
+    /// (OSC 52) when there's none of them.
+    fn copy_selection(&mut self) {
+        let text = self.selection_text();
+        if text.is_empty() {
+            return;
+        }
+        let n = text.chars().count();
+        let what = format!("{n} character{}", if n == 1 { "" } else { "s" });
+        match platform::copy(std::ffi::OsStr::new(&text)) {
+            Ok(()) => self.flash(format!("copied {what}")),
+            Err(_) => {
+                let mut out = io::stdout();
+                let sent = out.write_all(format!("\x1b]52;c;{}\x07", preview::base64(text.as_bytes())).as_bytes()).and_then(|_| out.flush());
+                match sent {
+                    Ok(()) => self.flash(format!("copied {what} through the terminal")),
+                    Err(e) => self.flash(format!("couldn't copy it: {e}")),
+                }
+            }
         }
     }
 
@@ -2187,6 +2345,7 @@ impl App {
                     self.view_info = page.info;
                 }
                 self.view_lines = Some((path.clone(), w, page.lines));
+                self.view_sel = None;
                 // laid out again after a picture came in: back to the same place under the same heading
                 if let Some((a, off)) = self.view_keep.take()
                     && let Some((_, l)) = self.view_anchors.iter().find(|(x, _)| *x == a)
@@ -2211,6 +2370,19 @@ impl App {
                 for l in self.view_links.iter().filter(|l| l.id == id && l.line >= scroll && l.line < scroll + rows) {
                     for x in l.x0..l.x1.min(text.width) {
                         buf[(text.x + x, text.y + (l.line - scroll) as u16)].set_style(Style::new().fg(pal::TEXT).bg(pal::SEL).add_modifier(Modifier::BOLD));
+                    }
+                }
+            }
+            // the selection, from where it was pressed to the pointer
+            if let Some(sel) = &self.view_sel {
+                let (a, b) = if sel.anchor <= sel.head { (sel.anchor, sel.head) } else { (sel.head, sel.anchor) };
+                let buf = f.buffer_mut();
+                for row in a.0.max(scroll)..=b.0.min((scroll + rows).saturating_sub(1)) {
+                    let start = self.view_info.get(row).map_or(0, |r| r.start);
+                    let from = if row == a.0 { a.1 } else { 0 }.max(start);
+                    let to = if row == b.0 { b.1.saturating_add(1) } else { text.width }.min(text.width);
+                    for x in from..to {
+                        buf[(text.x + x, text.y + (row - scroll) as u16)].set_bg(pal::PICK);
                     }
                 }
             }
@@ -2616,6 +2788,7 @@ impl App {
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "g G top and end, ctrl d u half a page"),
                     ("", "+ − 0 1 zoom a picture, drag to move"),
+                    ("", "drag over text to copy it, y again"),
                     ("", "o opens it in its app, esc back"),
                     ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),
@@ -2894,6 +3067,7 @@ mod pal {
     pub const RED: Color = Rgb(0xe0, 0x6c, 0x6c);
     pub const SEL: Color = Rgb(0x22, 0x30, 0x25); // the selected row
     pub const GUTTER: Color = Rgb(0x3a, 0x43, 0x3b); // the bar between line numbers and code
+    pub const PICK: Color = Rgb(0x3a, 0x4d, 0x3e); // text selected with the mouse
 }
 
 /// Launch animation, in ms: log lines, then the wordmark wipes in, holds, dissolves, and the

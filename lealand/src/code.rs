@@ -103,6 +103,60 @@ fn wrap(line: &Line<'static>, room: usize) -> Vec<Vec<Span<'static>>> {
     rows
 }
 
+/// A laid-out line as the cells it covers: each character, and the column it starts at.
+pub fn cells(line: &Line) -> Vec<(u16, char)> {
+    let mut v = Vec::new();
+    let mut x = 0u16;
+    for s in &line.spans {
+        for c in s.content.chars() {
+            let w = c.width().unwrap_or(0) as u16;
+            if w == 0 {
+                continue;
+            }
+            v.push((x, c));
+            x += w;
+        }
+    }
+    v
+}
+
+/// The columns (from, to, `to` not included) of the word at column `col`: letters, digits and
+/// underscores, or else a run of whatever is there (spaces, or punctuation).
+pub fn word_at(line: &Line, col: u16) -> (u16, u16) {
+    let cells = cells(line);
+    let Some(i) = cells.iter().rposition(|(x, _)| *x <= col) else { return (col, col + 1) };
+    let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+    let k = class(cells[i].1);
+    let mut a = i;
+    while a > 0 && class(cells[a - 1].1) == k {
+        a -= 1;
+    }
+    let mut b = i;
+    while b + 1 < cells.len() && class(cells[b + 1].1) == k {
+        b += 1;
+    }
+    let end = cells[b].0 + cells[b].1.width().unwrap_or(1) as u16;
+    (cells[a].0, end)
+}
+
+/// The text from `from` to `to` (row and column, `to` not included) of laid-out lines, without
+/// what comes before each row's `start` (a gutter, a quote's bar, a bullet). A row that wraps the
+/// one before is joined to it with `soft_join`, and other rows with a newline.
+pub fn selected_text(lines: &[Line], info: &[RowInfo], from: (usize, u16), to: (usize, u16), soft_join: &str) -> String {
+    let mut out = String::new();
+    let last = to.0.min(lines.len().saturating_sub(1));
+    for (row, line) in lines.iter().enumerate().take(last + 1).skip(from.0) {
+        let start = info.get(row).map_or(0, |r| r.start);
+        let (a, b) = (if row == from.0 { from.1.max(start) } else { start }, if row == to.0 { to.1 } else { u16::MAX });
+        let piece: String = cells(line).into_iter().filter(|(x, _)| *x >= a && *x < b).map(|(_, c)| c).collect();
+        if row > from.0 {
+            out.push_str(if info.get(row).is_some_and(|r| r.soft) { soft_join } else { "\n" });
+        }
+        out.push_str(piece.trim_end());
+    }
+    out
+}
+
 /// "Rust · LF · UTF-8 · 4 spaces": the language, line endings, encoding and indentation, from
 /// the first 64 KB.
 fn status(path: &Path, bytes: &[u8]) -> String {
@@ -276,6 +330,21 @@ mod tests {
         assert!(info.iter().all(|r| r.start == 6));
         // the colours stay with their letters
         assert_eq!(lines[5].spans.len(), 4);
+    }
+
+    #[test]
+    fn selections_copy_the_text_not_the_gutter() {
+        let src: Vec<Line<'static>> = vec![Line::from("fn main() {"), Line::from("    let long_name = 1;"), Line::from("}")];
+        let (lines, info) = layout(&src, 20); // 6 of gutter, 14 of text: the second line wraps
+        // from "main" to the end of the wrapped line, joined back without a break
+        let got = selected_text(&lines, &info, (0, 9), (2, 6 + 14), "");
+        assert_eq!(got, "main() {\n    let long_name = 1;");
+        // the gutter can't be copied, even when the selection starts in it
+        assert_eq!(selected_text(&lines, &info, (3, 0), (3, 7), ""), "}");
+        assert_eq!(word_at(&lines[1], 15), (14, 20)); // "long_n", up to where the line wraps
+        assert_eq!(word_at(&lines[0], 7), (6, 8)); // "fn"
+        assert_eq!(word_at(&lines[0], 13), (13, 15)); // "()"
+        assert_eq!(word_at(&lines[0], 8), (8, 9)); // the space between
     }
 
     #[test]
