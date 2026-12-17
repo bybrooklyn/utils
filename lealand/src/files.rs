@@ -409,7 +409,11 @@ impl App {
                 (format!("put back {}", count(paths.len() - errs.len())), errs, paths)
             }
             Undo::Moved(pairs) => {
-                let errs: Vec<String> = pairs.iter().filter_map(|(from, to)| move_one(to, from).err()).collect();
+                // never onto something that has taken the old name since
+                let errs: Vec<String> = pairs
+                    .iter()
+                    .filter_map(|(from, to)| if fs::symlink_metadata(from).is_ok() { Some(format!("{} is taken now", from.display())) } else { move_one(to, from).err() })
+                    .collect();
                 let touched = pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
                 (format!("moved {} back", count(pairs.len() - errs.len())), errs, touched)
             }
