@@ -15,20 +15,16 @@ use std::{
     thread,
 };
 
-/// A picture as PNG, with its width and height in pixels.
-pub type Png = (Vec<u8>, u32, u32);
-
-/// A preview made on the previewer's thread: the lines for the pane, and the picture when it is one.
+/// A preview made on the previewer's thread: the lines for the pane.
 pub struct Made {
     pub path: PathBuf,
     pub width: u16,
     pub lines: Vec<Line<'static>>,
-    pub image: Option<Png>,
 }
 
 /// Makes the fullscreen preview pane's contents on a thread of its own: a folder's listing, a
-/// file coloured by bat, markdown, or a picture converted by ImageMagick, none of which should
-/// hold up moving the cursor. Only the newest request is worked on.
+/// file coloured by bat or markdown, none of which should hold up moving the cursor. (Pictures
+/// are read by the picture store.) Only the newest request is worked on.
 pub struct Previewer {
     tx: mpsc::Sender<(PathBuf, usize, u16, Hidden)>,
     pub rx: mpsc::Receiver<Made>,
@@ -44,8 +40,8 @@ impl Previewer {
                     job = newer;
                 }
                 let (path, n, width, hidden) = job;
-                let (lines, image) = make(&path, n, width, hidden);
-                if done.send(Made { path, width, lines, image }).is_err() {
+                let lines = make(&path, n, width, hidden);
+                if done.send(Made { path, width, lines }).is_err() {
                     return;
                 }
             }
@@ -59,7 +55,7 @@ impl Previewer {
     }
 }
 
-fn make(path: &Path, n: usize, width: u16, hidden: Hidden) -> (Vec<Line<'static>>, Option<Png>) {
+fn make(path: &Path, n: usize, width: u16, hidden: Hidden) -> Vec<Line<'static>> {
     if path.is_dir() {
         let lines = match crate::scan::read(path, hidden) {
             Ok(v) if v.is_empty() => vec![Line::from(" empty".fg(pal::DIM))],
@@ -75,7 +71,7 @@ fn make(path: &Path, n: usize, width: u16, hidden: Hidden) -> (Vec<Line<'static>
                 .collect(),
             Err(e) => vec![Line::from(format!(" {}", e.kind()).fg(pal::RED))],
         };
-        return (lines, None);
+        return lines;
     }
     if crate::is_markdown(path) {
         let text = fs::read(path).map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned()).unwrap_or_default();
@@ -88,34 +84,33 @@ fn make(path: &Path, n: usize, width: u16, hidden: Hidden) -> (Vec<Line<'static>
                 Line::from(spans).style(l.style)
             })
             .collect();
-        return (lines, None);
+        return lines;
     }
     if is_image(path) {
-        return match png(path) {
-            Some((png, w, h)) => {
-                let say = if can_draw_images() { String::new() } else { format!(" a picture, {w} × {h}") };
-                (vec![Line::from(say.fg(pal::DIM))], Some((png, w, h)))
-            }
-            None => (vec![Line::from(" a picture ImageMagick couldn't read".fg(pal::DIM))], None),
+        // drawn over the pane when the terminal can; otherwise only its size is said
+        let say = match crate::pictures::size(path) {
+            _ if can_draw_images() => String::new(),
+            Some((w, h)) => format!(" a picture, {w} × {h}"),
+            None => " a picture".into(),
         };
+        return vec![Line::from(say.fg(pal::DIM))];
     }
     let mut buf = vec![0; 64 * 1024];
     let got = fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
     buf.truncate(got);
     if buf.contains(&0) {
         let size = fs::metadata(path).map_or(0, |m| m.len());
-        return (vec![Line::from(format!(" binary, {}", crate::human(size)).fg(pal::DIM))], None);
+        return vec![Line::from(format!(" binary, {}", crate::human(size)).fg(pal::DIM))];
     }
     if let Some(lines) = text(path, n, width) {
-        return (lines, None);
+        return lines;
     }
-    let lines = String::from_utf8_lossy(&buf)
+    String::from_utf8_lossy(&buf)
         .lines()
         .take(n)
         .enumerate()
         .map(|(i, l)| Line::from(vec![format!(" {:>3} ", i + 1).fg(pal::FAINT), l.replace('\t', "    ").fg(pal::TEXT)]))
-        .collect();
-    (lines, None)
+        .collect()
 }
 
 /// A file's first `n` lines, coloured by bat when it's there.
@@ -234,72 +229,6 @@ pub fn can_draw_images() -> bool {
         || env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("ghostty"))
 }
 
-/// The picture as PNG with its size: read as is, or converted by ImageMagick.
-pub fn png(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
-    if fs::metadata(path).ok()?.len() > 64 << 20 {
-        return None;
-    }
-    let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    let bytes = if is_png {
-        fs::read(path).ok()?
-    } else {
-        let src = format!("{}[0]", path.display());
-        let out = Command::new("magick")
-            .args([src.as_str(), "-auto-orient", "-resize", "1600x1600>", "png:-"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success());
-        match out {
-            Some(o) => o.stdout,
-            None if cfg!(target_os = "macos") => sips(path)?,
-            None => return None,
-        }
-    };
-    if bytes.len() < 24 || &bytes[1..4] != b"PNG" {
-        return None;
-    }
-    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
-    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    Some((bytes, w, h))
-}
-
-/// macOS's own converter, for when ImageMagick isn't installed: to a PNG no bigger than
-/// 1600 pixels, through a file in the temp folder since sips can't write to a pipe.
-fn sips(path: &Path) -> Option<Vec<u8>> {
-    let out = env::temp_dir().join(format!("lealand-{}.png", std::process::id()));
-    let ok = Command::new("sips")
-        .args(["-s", "format", "png", "-Z", "1600"])
-        .arg(path)
-        .arg("--out")
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let bytes = ok.then(|| fs::read(&out).ok()).flatten();
-    let _ = fs::remove_file(&out);
-    bytes
-}
-
-/// Escape codes that draw `png` at the cursor, `cols` by `rows` cells.
-pub fn kitty(png: &[u8], cols: u16, rows: u16) -> String {
-    let data = base64(png);
-    let chunks: Vec<&str> = data.as_bytes().chunks(4096).map(|c| std::str::from_utf8(c).unwrap()).collect();
-    let mut out = String::new();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let more = u8::from(i + 1 < chunks.len());
-        if i == 0 {
-            out += &format!("\x1b_Gf=100,a=T,q=2,C=1,c={cols},r={rows},m={more};{chunk}\x1b\\");
-        } else {
-            out += &format!("\x1b_Gm={more};{chunk}\x1b\\");
-        }
-    }
-    out
-}
-
 /// Sends `png` to the terminal as picture `id`, without showing it yet.
 pub fn kitty_send(id: u32, png: &[u8]) -> String {
     let data = base64(png);
@@ -316,11 +245,17 @@ pub fn kitty_send(id: u32, png: &[u8]) -> String {
     out
 }
 
-/// Shows picture `id` (already sent) at the cursor, `cols` by `rows` cells, cropped to the
-/// pixel rectangle `crop` (x, y, width, height) when there is one.
-pub fn kitty_place(id: u32, cols: u16, rows: u16, crop: Option<(u32, u32, u32, u32)>) -> String {
+/// Shows picture `id` (already sent) at the cursor as placement `p`, `cols` by `rows` cells,
+/// cropped to the pixel rectangle `crop` (x, y, width, height) when there is one. A placement
+/// with the same ids replaces the one before.
+pub fn kitty_place(id: u32, p: u32, cols: u16, rows: u16, crop: Option<(u32, u32, u32, u32)>) -> String {
     let crop = crop.map_or(String::new(), |(x, y, w, h)| format!(",x={x},y={y},w={w},h={h}"));
-    format!("\x1b_Ga=p,q=2,C=1,i={id},c={cols},r={rows}{crop}\x1b\\")
+    format!("\x1b_Ga=p,q=2,C=1,i={id},p={p},c={cols},r={rows}{crop}\x1b\\")
+}
+
+/// Takes placement `p` of picture `id` off the screen; the terminal keeps the picture.
+pub fn kitty_unplace(id: u32, p: u32) -> String {
+    format!("\x1b_Ga=d,d=i,q=2,i={id},p={p}\x1b\\")
 }
 
 /// Forgets picture `id`, so the terminal frees it.

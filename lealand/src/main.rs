@@ -8,6 +8,7 @@ mod icons;
 mod jump;
 mod logo;
 mod markdown;
+mod pictures;
 mod platform;
 mod preview;
 mod scan;
@@ -90,6 +91,25 @@ enum Mode {
     Rename { from: PathBuf, text: String },
 }
 
+/// The viewer's zoom, pan and place in an animation, for the picture it's showing.
+#[derive(Default)]
+struct PicView {
+    path: Option<PathBuf>,    // the picture the rest is for
+    zoom: Option<f64>,        // screen pixels per picture pixel; None fits it to the screen
+    center: (f64, f64),       // the point of the picture in the middle, 0 to 1 each way
+    frame: usize,
+    next: Option<Instant>,    // when the next frame is due
+    paused: bool,
+    drag: Option<(u16, u16, (f64, f64))>, // where a drag to pan started, and the middle then
+}
+
+/// A picture placed on screen: the id it was sent as, and where.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    id: u32,
+    geo: pictures::Geo,
+}
+
 /// The viewer's footer buttons.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ViewBtn {
@@ -101,6 +121,9 @@ enum ViewBtn {
     End,
     Prev,
     Next,
+    ZoomIn,
+    ZoomOut,
+    Fit,
     Open,
     Back,
 }
@@ -159,9 +182,11 @@ struct App {
     previewer: preview::Previewer,
     previews: (u16, HashMap<PathBuf, Vec<Line<'static>>>, std::collections::VecDeque<PathBuf>), // made for this width, newest last
     preview_want: Option<(PathBuf, Instant, bool)>, // the file under the cursor, since when, and whether it's been asked for
-    image: Option<(PathBuf, Vec<u8>, u32, u32)>,
-    image_area: Rect,
-    shown_image: Option<(PathBuf, Rect)>,
+    pictures: pictures::Store, // every picture shown, read in the background
+    pic_sizes: HashMap<PathBuf, Option<(u32, u32)>>, // pictures' sizes in pixels, for laying out markdown
+    pic_view: PicView,         // the viewer's zoom, pan and frame
+    image_area: Rect,          // where the fullscreen preview pane draws a picture
+    shown_image: Option<Shown>, // the picture placed for the viewer or the preview pane
     view_from_inline: bool, // the viewer took over from the inline view, so closing it goes back
     view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
     view_info: Vec<code::RowInfo>, // what each of those rows is: its line in the file, and where its text starts
@@ -182,11 +207,11 @@ struct App {
     dragging: bool, // the scrollbar's thumb is held
     menu_area: Rect, // where the right-click menu was drawn, for the mouse
     doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
-    pics: HashMap<PathBuf, Option<(Vec<u8>, u32, u32)>>, // pictures read for it, as PNG with their size
-    kitty_ids: HashMap<PathBuf, u32>, // pictures the terminal already holds, by the id they were sent as
+    term_ids: HashMap<(PathBuf, usize, u32), u32>, // pictures the terminal holds (by frame and width read at), by the id they were sent as
+    term_order: std::collections::VecDeque<PathBuf>, // newest last, so the oldest can be freed
     next_id: u32,
     doc_rect: Rect, // where the markdown's text is drawn
-    shown_doc: Option<(PathBuf, usize, Rect)>, // what the markdown's pictures were last placed for
+    shown_doc: Option<(PathBuf, usize, Rect, usize)>, // what the markdown's pictures were last placed for, and how many were in
     sizes: HashMap<PathBuf, (Option<(u64, u64)>, Instant)>, // folder totals (bytes and files, None for /proc and such) and when they were found
     walker: scan::Sizes,
     walking: HashSet<PathBuf>, // folders being added up
@@ -324,6 +349,7 @@ fn run(app: &mut App) -> io::Result<()> {
     while !app.done || app.outro.is_some_and(|t| t.elapsed().as_millis() < OUTRO_END) {
         if app.toggle_full {
             app.toggle_full = false;
+            app.drop_images()?;
             erase(&mut term, app.full)?;
             app.full = !app.full;
             term = if app.full {
@@ -337,6 +363,7 @@ fn run(app: &mut App) -> io::Result<()> {
             };
         }
         if let Some(mut cmd) = app.tty_cmd.take() {
+            app.drop_images()?;
             erase(&mut term, app.full)?;
             // it runs on the alternate screen, so its output goes away with it and the screen comes
             // back as it was, instead of leaving logs above the listing
@@ -400,6 +427,7 @@ fn run(app: &mut App) -> io::Result<()> {
             app.outro_skipped = true; // only once
         }
     }
+    app.drop_images()?;
     erase(&mut term, app.full)?;
     // push everything above into scrollback, so the shell's next prompt starts at the top
     let y = cursor::position().map_or(0, |p| p.1);
@@ -443,7 +471,9 @@ impl App {
             previewer: preview::Previewer::new(),
             previews: (0, HashMap::new(), Default::default()),
             preview_want: None,
-            image: None,
+            pictures: pictures::Store::new(),
+            pic_sizes: HashMap::new(),
+            pic_view: PicView::default(),
             image_area: Rect::default(),
             shown_image: None,
             view_from_inline: false,
@@ -466,8 +496,8 @@ impl App {
             dragging: false,
             menu_area: Rect::default(),
             doc_pics: Vec::new(),
-            pics: HashMap::new(),
-            kitty_ids: HashMap::new(),
+            term_ids: HashMap::new(),
+            term_order: Default::default(),
             next_id: 1,
             doc_rect: Rect::default(),
             shown_doc: None,
@@ -540,6 +570,8 @@ impl App {
             || self.reading.is_some()
             || self.sys_rx.is_some()
             || self.code_rx.is_some()
+            || self.pictures.busy()
+            || self.animating()
             || !self.walking.is_empty()
             || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
             || matches!(self.mode, Mode::Jump { .. })
@@ -547,7 +579,7 @@ impl App {
 
     /// Only waiting on something in the background, so the screen needn't be drawn as often.
     fn only_waiting(&self) -> bool {
-        self.intro.is_none() && self.outro.is_none() && self.cascade.is_none() && self.pending.is_empty() && self.esc_at.is_none() && !matches!(self.mode, Mode::Jump { .. })
+        self.intro.is_none() && self.outro.is_none() && self.cascade.is_none() && self.pending.is_empty() && self.esc_at.is_none() && !matches!(self.mode, Mode::Jump { .. }) && !self.animating()
     }
 
     /// A folder's total size and file count, added up in the background; None until known.
@@ -588,47 +620,140 @@ impl App {
         }
     }
 
-    /// Puts the picture in the viewer, or the selected one over the preview pane, or takes the
-    /// old one away.
+    /// Puts the picture in the viewer (zoomed, panned and on its current frame), or the
+    /// selected one over the preview pane, or takes the old one away. Each picture is sent to the
+    /// terminal once; after that, showing it again, zooming or moving to the next frame is only
+    /// a new placement.
     fn place_image(&mut self) -> io::Result<()> {
-        let selected = self.selected().map(|e| e.path.clone());
-        let want = match (&self.mode, &self.image) {
-            _ if !preview::can_draw_images() => None,
-            (Mode::View { path, .. }, Some((p, ..))) if p == path => Some((p.clone(), self.view_area)),
-            (Mode::View { .. }, _) => None,
-            (_, Some((p, ..))) if self.full && selected.as_ref() == Some(p) => Some((p.clone(), self.image_area)),
-            _ => None,
-        };
-        if want == self.shown_image {
+        if !preview::can_draw_images() {
             return Ok(());
         }
-        let mut out = io::stdout();
-        out.write_all(preview::CLEAR.as_bytes())?;
-        // that freed the markdown's pictures too
-        self.kitty_ids.clear();
-        self.shown_doc = None;
-        if let (Some((_, a)), Some((_, png, w, h))) = (&want, &self.image) {
-            let a = *a;
-            let (cw, ch) = cell_px();
-            // as big as fits in the pane without stretching
-            let scale = (a.width as f64 * cw / *w as f64).min(a.height as f64 * ch / *h as f64).min(1.0); // never blown up past its own size
-            let cols = ((*w as f64 * scale / cw).round() as u16).clamp(1, a.width.max(1));
-            let rows = ((*h as f64 * scale / ch).round() as u16).clamp(1, a.height.max(1));
-            // the viewer centres it; the preview pane keeps it top left, under the title
-            let (x, y) = if matches!(self.mode, Mode::View { .. }) { (a.x + (a.width - cols) / 2, a.y + (a.height - rows) / 2) } else { (a.x, a.y) };
-            execute!(out, cursor::MoveTo(x, y))?;
-            out.write_all(preview::kitty(png, cols, rows).as_bytes())?;
+        let target = match &self.mode {
+            Mode::View { path, .. } if preview::is_image(path) => Some((path.clone(), self.view_area, true)),
+            Mode::View { .. } => None,
+            _ if self.full => self.selected().filter(|e| !e.dir && preview::is_image(&e.path)).map(|e| (e.path.clone(), self.image_area, false)),
+            _ => None,
+        };
+        let cell = cell_px();
+        let want = target.and_then(|(path, area, viewer)| {
+            let boxed = self.pic_box(&path, area, viewer);
+            let pic = self.pictures.want(&path, boxed, true)?;
+            let mine = viewer && self.pic_view.path.as_ref() == Some(&path);
+            let frame = if mine { self.pic_view.frame.min(pic.frames.len() - 1) } else { 0 };
+            let (zoom, center) = if mine { (self.pic_view.zoom, self.pic_view.center) } else { (None, (0.5, 0.5)) };
+            // the viewer fills its area and centres the picture; the preview pane shows it at
+            // its own size at most, top left under the title
+            let geo = pictures::geometry(area, cell, pic.full, (pic.w, pic.h), zoom, center, viewer, viewer);
+            Some((path, frame, pic, geo))
+        });
+        let mut out = String::new();
+        let shown = match want {
+            Some((path, frame, pic, geo)) => {
+                let id = self.term_id(&path, frame, pic.w, &pic.frames[frame].0, &mut out);
+                let now = Some(Shown { id, geo });
+                if now == self.shown_image && out.is_empty() {
+                    return Ok(());
+                }
+                out += &format!("\x1b[{};{}H", geo.y + 1, geo.x + 1);
+                out += &preview::kitty_place(id, 1, geo.cols, geo.rows, geo.crop);
+                now
+            }
+            None if self.shown_image.is_none() => return Ok(()),
+            None => None,
+        };
+        // the old one goes after the new one is up, so there's no gap between frames; a picture
+        // placed again under the same id has already replaced itself
+        if let Some(old) = &self.shown_image
+            && shown.as_ref().is_none_or(|s| s.id != old.id)
+        {
+            out += &preview::kitty_unplace(old.id, 1);
         }
-        out.flush()?;
-        self.shown_image = want;
+        let mut stdout = io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()?;
+        self.shown_image = shown;
+        Ok(())
+    }
+
+    /// The most pixels a picture needs to be read at for this area: as big as the area, or as
+    /// big as a zoom in the viewer shows it (up to 8192 a side).
+    fn pic_box(&self, path: &Path, area: Rect, viewer: bool) -> (u32, u32) {
+        let (cw, ch) = cell_px();
+        let fit = ((area.width as f64 * cw) as u32, (area.height as f64 * ch) as u32);
+        let zoomed = viewer && self.pic_view.path.as_deref() == Some(path);
+        match (self.pic_view.zoom.filter(|_| zoomed), self.pictures.get(path)) {
+            (Some(s), Some(p)) => {
+                let need = |own: u32| ((own as f64 * s) as u32).min(own).min(8192);
+                (need(p.full.0).max(fit.0.min(p.full.0)), need(p.full.1).max(fit.1.min(p.full.1)))
+            }
+            _ => fit,
+        }
+    }
+
+    /// The id a picture's frame was sent to the terminal as, sending it first if it hasn't been.
+    /// The terminal keeps the newest 24 pictures; older ones are freed.
+    fn term_id(&mut self, path: &Path, frame: usize, w: u32, png: &[u8], out: &mut String) -> u32 {
+        let key = (path.to_path_buf(), frame, w);
+        if let Some(id) = self.term_ids.get(&key) {
+            return *id;
+        }
+        // the same picture read at another size isn't needed any more
+        let stale: Vec<_> = self.term_ids.keys().filter(|k| k.0 == path && k.1 == frame).cloned().collect();
+        for k in stale {
+            if let Some(id) = self.term_ids.remove(&k) {
+                *out += &preview::kitty_free(id);
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        *out += &preview::kitty_send(id, png);
+        self.term_ids.insert(key, id);
+        self.term_order.retain(|p| p != path);
+        self.term_order.push_back(path.to_path_buf());
+        while self.term_order.len() > 24 {
+            let Some(old) = self.term_order.pop_front() else { break };
+            let gone: Vec<_> = self.term_ids.keys().filter(|k| k.0 == old).cloned().collect();
+            for k in gone {
+                if let Some(id) = self.term_ids.remove(&k) {
+                    *out += &preview::kitty_free(id);
+                }
+            }
+        }
+        id
+    }
+
+    /// Frees every picture this program sent, before the screen they're on goes away.
+    fn drop_images(&mut self) -> io::Result<()> {
+        if !self.term_ids.is_empty() {
+            let mut out = io::stdout();
+            out.write_all(preview::CLEAR.as_bytes())?;
+            out.flush()?;
+        }
+        self.term_ids.clear();
+        self.term_order.clear();
+        self.shown_image = None;
+        self.shown_doc = None;
         Ok(())
     }
 
     /// Puts the markdown's pictures where their room is on screen, cropped where the page's
-    /// edge cuts them. Each is sent to the terminal once and only placed again on a scroll.
+    /// edge cuts them. Each is placed again on a scroll, and when one that was being read comes in.
     fn place_doc_images(&mut self) -> io::Result<()> {
+        let cell = cell_px();
         let want = match &self.mode {
-            Mode::View { path, scroll } if !self.doc_pics.is_empty() && preview::can_draw_images() => Some((path.clone(), *scroll, self.doc_rect)),
+            Mode::View { path, scroll } if !self.doc_pics.is_empty() && preview::can_draw_images() => {
+                // the ones on screen are asked for; how many are in says when to place them again
+                let (scroll, r) = (*scroll, self.doc_rect);
+                let mut ready = 0;
+                for i in 0..self.doc_pics.len() {
+                    let (pl, p) = (self.doc_pics[i].0.clone(), self.doc_pics[i].1.clone());
+                    if visible(pl.line, pl.rows, scroll, r.height as usize).is_some() {
+                        let boxed = ((pl.cols as f64 * cell.0) as u32, (pl.rows as f64 * cell.1) as u32);
+                        ready += usize::from(self.pictures.want(&p, boxed, true).is_some());
+                    }
+                }
+                Some((path.clone(), scroll, r, ready))
+            }
             _ => None,
         };
         if want == self.shown_doc {
@@ -638,32 +763,17 @@ impl App {
         if self.shown_doc.is_some() {
             out += preview::UNPLACE;
         }
-        match &want {
-            None => {
-                for (_, id) in self.kitty_ids.drain() {
-                    out += &preview::kitty_free(id);
-                }
-            }
-            Some((_, scroll, r)) => {
-                for (pl, path) in &self.doc_pics {
-                    let Some((top, rows, at)) = visible(pl.line, pl.rows, *scroll, r.height as usize) else { continue };
-                    let Some(Some((png, w, h))) = self.pics.get(path) else { continue };
-                    let id = match self.kitty_ids.get(path) {
-                        Some(id) => *id,
-                        None => {
-                            let id = self.next_id;
-                            self.next_id += 1;
-                            out += &preview::kitty_send(id, png);
-                            self.kitty_ids.insert(path.clone(), id);
-                            id
-                        }
-                    };
-                    // the rows of pixels that show
-                    let per = *h as f64 / pl.rows as f64;
-                    let (y0, y1) = ((top as f64 * per).round() as u32, (((top + rows) as f64 * per).round() as u32).min(*h));
-                    out += &format!("\x1b[{};{}H", r.y as usize + at + 1, r.x + pl.col + 1);
-                    out += &preview::kitty_place(id, pl.cols, rows, Some((0, y0, *w, y1 - y0)));
-                }
+        if let Some((_, scroll, r, _)) = &want {
+            for i in 0..self.doc_pics.len() {
+                let (pl, path) = (self.doc_pics[i].0.clone(), self.doc_pics[i].1.clone());
+                let Some((top, rows, at)) = visible(pl.line, pl.rows, *scroll, r.height as usize) else { continue };
+                let Some(pic) = self.pictures.get(&path) else { continue };
+                let id = self.term_id(&path, 0, pic.w, &pic.frames[0].0, &mut out);
+                // the rows of pixels that show
+                let per = pic.h as f64 / pl.rows as f64;
+                let (y0, y1) = ((top as f64 * per).round() as u32, (((top + rows) as f64 * per).round() as u32).min(pic.h));
+                out += &format!("\x1b[{};{}H", r.y as usize + at + 1, r.x + pl.col + 1);
+                out += &preview::kitty_place(id, 2 + i as u32, pl.cols, rows, Some((0, y0, pic.w, y1.saturating_sub(y0).max(1))));
             }
         }
         let mut stdout = io::stdout();
@@ -673,17 +783,18 @@ impl App {
         Ok(())
     }
 
-    /// Markdown laid out `width` wide with room for its pictures, and where they go.
+    /// Markdown laid out `width` wide with room for its pictures, and where they go. Their sizes
+    /// come from the files' headers; the pictures themselves are read later, in the background.
     fn markdown_with_pictures(&mut self, path: &Path, width: u16) -> markdown::Page {
         let text = fs::read(path).map(|b| String::from_utf8_lossy(&b[..b.len().min(VIEW_MAX as usize)]).into_owned()).unwrap_or_default();
         let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let (cw, ch) = cell_px();
-        let pics = &mut self.pics;
         let draw = preview::can_draw_images();
+        let sizes = &mut self.pic_sizes;
         let mut size = |url: &str, avail: usize| {
             let p = picture_path(url, &base).filter(|_| draw)?;
-            let (_, w, h) = pics.entry(p.clone()).or_insert_with(|| preview::png(&p)).as_ref()?;
-            Some(fit_cells(*w, *h, avail, cw, ch, PICTURE_ROWS))
+            let (w, h) = (*sizes.entry(p.clone()).or_insert_with(|| pictures::size(&p)))?;
+            Some(fit_cells(w, h, avail, cw, ch, PICTURE_ROWS))
         };
         markdown::render_with_images(&text, width as usize, &mut size)
     }
@@ -710,6 +821,8 @@ impl App {
         self.pump_sizes();
         self.pump_listing();
         self.pump_previews();
+        self.pictures.pump();
+        self.animate();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
                 Ok((dir, map)) if dir == self.dir => {
@@ -749,6 +862,8 @@ impl App {
         self.counts.retain(|p, _| !p.starts_with(&dir));
         self.forget_size(&dir);
         self.previews.1.clear();
+        self.pictures.clear();
+        self.pic_sizes.clear();
         self.reload(self.selected().map_or(Select::Top, |e| Select::Keep(e.name.clone(), self.sel)));
     }
 
@@ -851,10 +966,7 @@ impl App {
             if m.width != self.previews.0 {
                 continue;
             }
-            if let Some(img) = m.image {
-                self.image = Some((m.path.clone(), img.0, img.1, img.2));
-            }
-            // the newest 32 are kept (a picture's only while it's the one in self.image)
+            // the newest 32 are kept
             let (_, cache, order) = &mut self.previews;
             cache.insert(m.path.clone(), m.lines);
             order.retain(|p| *p != m.path);
@@ -909,8 +1021,23 @@ impl App {
         match &mut self.mode {
             Mode::View { path, .. } => {
                 let (pic, p, page) = (preview::is_image(path), path.clone(), self.view_rows.saturating_sub(1).max(1) as isize);
+                let zoomed = pic && self.pic_view.zoom.is_some();
+                let animated = pic && self.pictures.get(&p).is_some_and(|x| x.frames.len() > 1);
                 match (ch, combo) {
                     (Some('q'), _) => self.close_view(),
+                    // zoomed in, the arrows (and hjkl) move around the picture instead
+                    (Some('h'), _) | (_, key!(left)) if zoomed => self.pan(-1.0, 0.0),
+                    (Some('l'), _) | (_, key!(right)) if zoomed => self.pan(1.0, 0.0),
+                    (Some('k'), _) | (_, key!(up)) if zoomed => self.pan(0.0, -1.0),
+                    (Some('j'), _) | (_, key!(down)) if zoomed => self.pan(0.0, 1.0),
+                    (Some('+' | '='), _) if pic => self.zoom_by(1.25),
+                    (Some('-'), _) if pic => self.zoom_by(0.8),
+                    (Some('0'), _) if pic => self.pic_view.zoom = None,
+                    (Some('1'), _) if pic => self.zoom_to(1.0),
+                    (Some(' '), _) if animated => {
+                        self.pic_view.paused = !self.pic_view.paused;
+                        self.pic_view.next = None;
+                    }
                     (_, key!(esc) | key!(left) | key!(backspace)) => self.view_back(),
                     (Some('o'), _) => {
                         self.close_view();
@@ -1238,6 +1365,7 @@ impl App {
             self.counts.insert(dest, n);
         }
         self.previews.1.remove(from);
+        self.pictures.forget(from);
         self.reload(Select::Name(to.to_string()));
     }
 
@@ -1340,6 +1468,9 @@ impl App {
             ViewBtn::End => self.view_scroll(isize::MAX),
             ViewBtn::Prev => self.view_step(false),
             ViewBtn::Next => self.view_step(true),
+            ViewBtn::ZoomIn => self.zoom_by(1.25),
+            ViewBtn::ZoomOut => self.zoom_by(0.8),
+            ViewBtn::Fit => self.pic_view.zoom = None,
             ViewBtn::Open => {
                 self.close_view();
                 self.open(path, false);
@@ -1388,10 +1519,85 @@ impl App {
         self.scrollbar = None;
         self.dragging = false;
         self.doc_pics.clear();
-        self.pics.clear();
+        self.pic_sizes.clear();
+        self.pic_view = PicView::default();
         if std::mem::take(&mut self.view_from_inline) {
             self.toggle_full = true;
         }
+    }
+
+    /// Zooms the picture in the viewer by `f`, about the middle of the screen. Zooming out stops
+    /// once it fits again.
+    fn zoom_by(&mut self, f: f64) {
+        let Mode::View { path, .. } = &self.mode else { return };
+        let Some(pic) = self.pictures.get(path) else { return };
+        let fit = pictures::fit_scale(self.view_area, cell_px(), pic.full, true);
+        let now = self.pic_view.zoom.unwrap_or(fit);
+        let next = (now * f).min(32.0);
+        self.pic_view.zoom = if f < 1.0 && next <= fit * 1.01 { None } else { Some(next) };
+        self.keep_in_view();
+    }
+
+    /// Zooms to `scale` screen pixels per picture pixel (1 shows it pixel for pixel).
+    fn zoom_to(&mut self, scale: f64) {
+        self.pic_view.zoom = Some(scale);
+        self.keep_in_view();
+    }
+
+    /// Moves around a zoomed picture by a fifth of the screen, `dx` and `dy` being -1, 0 or 1.
+    fn pan(&mut self, dx: f64, dy: f64) {
+        let Mode::View { path, .. } = &self.mode else { return };
+        let (Some(pic), Some(scale)) = (self.pictures.get(path), self.pic_view.zoom) else { return };
+        let (cw, ch) = cell_px();
+        let a = self.view_area;
+        let step = |cells: u16, cell: f64, own: u32| a_fraction(cells as f64 * cell / scale / own.max(1) as f64);
+        let (sx, sy) = (step(a.width, cw, pic.full.0), step(a.height, ch, pic.full.1));
+        self.pic_view.center = (self.pic_view.center.0 + dx * sx, self.pic_view.center.1 + dy * sy);
+        self.keep_in_view();
+    }
+
+    /// Moves a zoomed picture along with the pointer, from where the drag started.
+    fn drag_picture(&mut self, col: u16, row: u16) {
+        let Mode::View { path, .. } = &self.mode else { return };
+        let (Some((c0, r0, start)), Some(scale), Some(pic)) = (self.pic_view.drag, self.pic_view.zoom, self.pictures.get(path)) else { return };
+        let (cw, ch) = cell_px();
+        let dx = (col as f64 - c0 as f64) * cw / scale / pic.full.0.max(1) as f64;
+        let dy = (row as f64 - r0 as f64) * ch / scale / pic.full.1.max(1) as f64;
+        self.pic_view.center = (start.0 - dx, start.1 - dy);
+        self.keep_in_view();
+    }
+
+    /// Keeps a zoomed picture's middle where the picture still fills the screen.
+    fn keep_in_view(&mut self) {
+        let Mode::View { path, .. } = &self.mode else { return };
+        let Some(pic) = self.pictures.get(path) else { return };
+        let scale = self.pic_view.zoom.unwrap_or(1.0);
+        self.pic_view.center = pictures::clamp_center(self.view_area, cell_px(), pic.full, scale, self.pic_view.center);
+    }
+
+    /// Moves an animation on to its next frame when it's time.
+    fn animate(&mut self) {
+        let Mode::View { path, .. } = &self.mode else { return };
+        if self.pic_view.paused || self.pic_view.path.as_ref() != Some(path) {
+            return;
+        }
+        let Some(pic) = self.pictures.get(path).filter(|p| p.frames.len() > 1) else { return };
+        let now = Instant::now();
+        let delay = |i: usize| Duration::from_millis(pic.frames[i % pic.frames.len()].1.max(20) as u64);
+        match self.pic_view.next {
+            None => self.pic_view.next = Some(now + delay(self.pic_view.frame)),
+            Some(t) if now >= t => {
+                self.pic_view.frame = (self.pic_view.frame + 1) % pic.frames.len();
+                // a slow terminal falls behind rather than racing to catch up
+                self.pic_view.next = Some(t.max(now - Duration::from_millis(50)) + delay(self.pic_view.frame));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Whether the viewer is playing an animation.
+    fn animating(&self) -> bool {
+        matches!(&self.mode, Mode::View { path, .. } if !self.pic_view.paused && self.pictures.get(path).is_some_and(|p| p.frames.len() > 1))
     }
 
     /// The next or previous picture in the folder, with the listing's cursor following along.
@@ -1466,6 +1672,9 @@ impl App {
                     self.view_hover = link.map(|l| l.0);
                     self.view_hover_row = self.doc_row(m.column, m.row);
                 }
+                // ctrl and the wheel zoom; the wheel alone steps through the folder
+                MouseEventKind::ScrollUp if pic && m.modifiers.contains(KeyModifiers::CONTROL) => self.zoom_by(1.25),
+                MouseEventKind::ScrollDown if pic && m.modifiers.contains(KeyModifiers::CONTROL) => self.zoom_by(0.8),
                 MouseEventKind::ScrollDown if pic => self.view_step(true),
                 MouseEventKind::ScrollUp if pic => self.view_step(false),
                 MouseEventKind::ScrollDown => self.view_scroll(1),
@@ -1476,7 +1685,13 @@ impl App {
                     self.drag_to(m.row);
                 }
                 MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.drag_to(m.row),
-                MouseEventKind::Up(_) => self.dragging = false,
+                // zoomed in, dragging moves the picture under the pointer
+                MouseEventKind::Down(MouseButton::Left) if on_pic && self.pic_view.zoom.is_some() => self.pic_view.drag = Some((m.column, m.row, self.pic_view.center)),
+                MouseEventKind::Drag(MouseButton::Left) if self.pic_view.drag.is_some() => self.drag_picture(m.column, m.row),
+                MouseEventKind::Up(_) => {
+                    self.dragging = false;
+                    self.pic_view.drag = None;
+                }
                 MouseEventKind::Down(MouseButton::Left) if link.is_some() => self.follow(&link.unwrap().1),
                 // the left half of a picture goes back one, the right half on one
                 MouseEventKind::Down(MouseButton::Left) if on_pic => self.view_step(m.column >= r.x + r.width / 2),
@@ -1755,6 +1970,7 @@ impl App {
         self.forget_size(&path);
         self.sizes.retain(|p, _| !p.starts_with(&path));
         self.previews.1.remove(&path);
+        self.pictures.forget(&path);
         self.reload(Select::Index(self.sel));
         true
     }
@@ -1845,19 +2061,50 @@ impl App {
             self.view_links.clear();
             self.scrollbar = None;
             self.doc_rect = Rect::default();
-            if self.image.as_ref().is_none_or(|i| i.0 != path) {
-                self.image = preview::png(&path).map(|(png, w, h)| (path.clone(), png, w, h));
+            if self.pic_view.path.as_ref() != Some(&path) {
+                self.pic_view = PicView { path: Some(path.clone()), center: (0.5, 0.5), ..PicView::default() };
             }
-            let pics: Vec<&Entry> = self.entries.iter().filter(|e| !e.dir && preview::is_image(&e.path)).collect();
-            let at = pics.iter().position(|e| e.path == path).map_or(String::new(), |i| format!("  ·  {} / {}", i + 1, pics.len()));
-            let info = match &self.image {
-                Some((_, _, w, h)) => format!("{w} × {h}  ·  {size}{at} "),
+            let boxed = self.pic_box(&path, body, true);
+            let pic = self.pictures.want(&path, boxed, true);
+            // read ahead: the next two and the one before, so stepping through doesn't wait
+            let pics: Vec<PathBuf> = self.entries.iter().filter(|e| !e.dir && preview::is_image(&e.path)).map(|e| e.path.clone()).collect();
+            let here = pics.iter().position(|p| *p == path);
+            if let Some(i) = here {
+                let (cw, ch) = cell_px();
+                let fit = ((body.width as f64 * cw) as u32, (body.height as f64 * ch) as u32);
+                for j in [i + 1, i + 2, i.wrapping_sub(1)] {
+                    if let Some(p) = pics.get(j) {
+                        self.pictures.want(p, fit, false);
+                    }
+                }
+            }
+            let at = here.map_or(String::new(), |i| format!("  ·  {} / {}", i + 1, pics.len()));
+            let info = match &pic {
+                Some(p) => {
+                    let scale = self.pic_view.zoom.unwrap_or_else(|| pictures::fit_scale(body, cell_px(), p.full, true));
+                    let how = if self.pic_view.zoom.is_some() { format!("{:.0}%", scale * 100.0) } else { format!("fit, {:.0}%", scale * 100.0) };
+                    let frames = match p.frames.len() {
+                        1 => String::new(),
+                        n => format!("  ·  frame {} / {n}{}", self.pic_view.frame.min(n - 1) + 1, if self.pic_view.paused { ", paused" } else { "" }),
+                    };
+                    format!("{} × {}  ·  {how}  ·  {size}{at}{frames} ", p.full.0, p.full.1)
+                }
                 None => {
-                    f.render_widget(Paragraph::new("ImageMagick couldn't read this picture".fg(pal::DIM)), body);
+                    let say = if self.pictures.failed.contains(&path) { "ImageMagick couldn't read this picture" } else { "loading…" };
+                    f.render_widget(Paragraph::new(say.fg(pal::DIM)), body);
                     format!("{size}{at} ")
                 }
             };
-            (info, vec![("← p previous", ViewBtn::Prev), ("→ n next", ViewBtn::Next), ("o opens it in an app", ViewBtn::Open), ("esc back", ViewBtn::Back)])
+            let keys = vec![
+                ("← p previous", ViewBtn::Prev),
+                ("→ n next", ViewBtn::Next),
+                ("+ zoom in", ViewBtn::ZoomIn),
+                ("− out", ViewBtn::ZoomOut),
+                ("0 fit", ViewBtn::Fit),
+                ("o opens it in an app", ViewBtn::Open),
+                ("esc back", ViewBtn::Back),
+            ];
+            (info, keys)
         } else {
             let md = is_markdown(&path);
             // markdown is read like a page: centred, at most 100 wide so lines stay readable. Code
@@ -1971,7 +2218,7 @@ impl App {
         self.view_foot = foot.y;
         for (i, (label, b)) in keys.into_iter().enumerate() {
             if i > 0 {
-                let sep = if matches!(b, ViewBtn::Down | ViewBtn::PageDown | ViewBtn::End) { " " } else { "  ·  " };
+                let sep = if matches!(b, ViewBtn::Down | ViewBtn::PageDown | ViewBtn::End | ViewBtn::ZoomOut) { " " } else { "  ·  " };
                 x += sep.width() as u16;
                 spans.push(sep.fg(pal::FAINT));
             }
@@ -2311,6 +2558,7 @@ impl App {
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "g G top and end, ctrl d u half a page"),
+                    ("", "+ − 0 1 zoom a picture, drag to move"),
                     ("", "o opens it in its app, esc back"),
                     ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),
@@ -2557,8 +2805,7 @@ impl App {
         if self.previews.0 != width {
             self.previews = (width, HashMap::new(), Default::default());
         }
-        let picture = preview::is_image(&path);
-        let have = self.previews.1.get(&path).filter(|_| !picture || self.image.as_ref().is_some_and(|i| i.0 == path));
+        let have = self.previews.1.get(&path);
         if let Some(lines) = have {
             return lines.clone();
         }
@@ -2971,6 +3218,11 @@ fn menu_items(dir: bool, viewable: bool) -> Vec<Item> {
         (false, true) => vec![Item::View, Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
         (false, false) => vec![Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
     }
+}
+
+/// A pan step: a fifth of what shows, as a fraction of the picture.
+fn a_fraction(shown: f64) -> f64 {
+    (shown / 5.0).min(0.5)
 }
 
 /// Where a `w` by `h` menu goes for a click at `at`: just below and right of it, or above it
