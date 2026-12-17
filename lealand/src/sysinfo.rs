@@ -8,7 +8,49 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
-use std::{collections::HashMap, collections::HashSet, env, ffi::CString, fs, path::Path, process::Command};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    ffi::CString,
+    fs,
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// A command's output, or nothing if it isn't there, fails, or takes longer than `limit`
+/// (nvidia-smi and wpctl can hang when their daemon does).
+pub fn out_timeout(cmd: &str, args: &[&str], limit: Duration) -> String {
+    let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return String::new() };
+    let mut pipe = child.stdout.take();
+    // read on the side, so a chatty command can't fill the pipe and stall
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let until = Instant::now() + limit;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(3)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let buf = reader.join().unwrap_or_default();
+    if ok { String::from_utf8_lossy(&buf).trim().to_string() } else { String::new() }
+}
+
+/// How long a probe may take before it's left out.
+const PROBE: Duration = Duration::from_millis(800);
 
 pub struct Item {
     pub group: &'static str,
@@ -36,25 +78,76 @@ pub fn all(full: bool) -> Vec<Item> {
 }
 
 fn linux() -> Vec<Item> {
+    let before = cpu_times();
+    let started = Instant::now();
+    // the slow ones (a program to run, or a big file to read) all at once, each on its own thread
+    let (pkgs, gpus, monitors, audio, wifi, look) = thread::scope(|s| {
+        let pkgs = s.spawn(pacman);
+        let gpus = s.spawn(gpus);
+        let monitors = s.spawn(monitors);
+        let audio = s.spawn(audio);
+        let wifi = s.spawn(wifi);
+        let look = s.spawn(look);
+        (pkgs.join().unwrap_or_default(), gpus.join().unwrap_or_default(), monitors.join().unwrap_or_default(), audio.join().unwrap_or_default(), wifi.join().unwrap_or_default(), look.join().unwrap_or_default())
+    });
     let mut v = vec![
         item("system", '\u{f303}', "os", os()),
         item("system", '\u{f2db}', "board", board()),
         item("system", '\u{f17c}', "kernel", read("/proc/sys/kernel/osrelease")),
         item("system", '\u{f017}', "uptime", uptime()),
-        item("system", '\u{f187}', "packages", packages()),
-        item("system", '\u{f108}', "desktop", desktop()),
+        item("system", '\u{f187}', "packages", packages(pkgs.0)),
+        item("system", '\u{f108}', "desktop", desktop(&pkgs.1)),
+    ];
+    v.extend(look);
+    v.extend([
         item("system", '\u{f489}', "shell", env::var("SHELL").unwrap_or_default().rsplit('/').next().unwrap_or("").to_string()),
-        item("system", '\u{f120}', "terminal", env::var("TERM_PROGRAM").unwrap_or_else(|_| env::var("TERM").unwrap_or_default())),
+        item("system", '\u{f120}', "terminal", terminal()),
         item("system", '\u{f1ab}', "language", env::var("LANG").unwrap_or_default()),
         item("hardware", '\u{f2db}', "cpu", cpu()),
-    ];
-    v.extend(gpus().into_iter().map(|g| item("hardware", '\u{f26c}', "gpu", g)));
+    ]);
+    // busy, over the time the probes above took: no waiting just to measure it
+    let wait = Duration::from_millis(40).saturating_sub(started.elapsed());
+    thread::sleep(wait);
+    v.push(load(before, cpu_times()));
+    for g in gpus {
+        v.push(item("hardware", '\u{f26c}', "gpu", g.0));
+        if let Some(vram) = g.1 {
+            v.push(vram);
+        }
+    }
     v.extend(memory());
-    v.extend(monitors().into_iter().map(|m| item("display", '\u{f108}', "monitor", m)));
+    v.extend(batteries());
+    v.extend(audio);
+    v.extend(monitors.into_iter().map(|m| item("display", '\u{f108}', "monitor", m)));
     v.extend(disks());
     v.extend(addresses().into_iter().map(|a| item("network", '\u{f0ac}', "local ip", a)));
+    v.extend(wifi);
     v.retain(|i| !i.value.is_empty());
     v
+}
+
+/// User and idle time of all CPUs so far, from /proc/stat.
+fn cpu_times() -> (u64, u64) {
+    let text = read("/proc/stat");
+    let v: Vec<u64> = text.lines().next().unwrap_or("").split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+    (v.iter().sum(), idle)
+}
+
+/// How busy the CPU was between two readings, the load averages and how many processes run.
+fn load(a: (u64, u64), b: (u64, u64)) -> Item {
+    let (total, idle) = (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
+    let busy = if total > 0 { Some(1.0 - idle as f64 / total as f64) } else { None };
+    let avg: Vec<String> = read("/proc/loadavg").split_whitespace().take(3).map(String::from).collect();
+    let procs = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().bytes().all(|c| c.is_ascii_digit())).count()).unwrap_or(0);
+    let mut value = String::new();
+    if avg.len() == 3 {
+        value = format!("{} · {} · {}", avg[0], avg[1], avg[2]);
+    }
+    if procs > 0 {
+        value += &format!(", {} processes", crate::thousands(procs));
+    }
+    Item { group: "hardware", icon: '\u{f4bc}', label: "load", value, bar: busy }
 }
 
 fn read(p: &str) -> String {
@@ -72,7 +165,18 @@ fn board() -> String {
     let vendor = vendor.split(" Co").next().unwrap_or(&vendor).to_string();
     let name = read("/sys/devices/virtual/dmi/id/board_name");
     let name = name.split(" (").next().unwrap_or(&name).to_string();
-    format!("{vendor} {name}").trim().to_string()
+    let mut s = format!("{vendor} {name}").trim().to_string();
+    let bios = read("/sys/devices/virtual/dmi/id/bios_version");
+    if !bios.is_empty() && !s.is_empty() {
+        // the date is mm/dd/yyyy; written the other way round, it sorts and reads anywhere
+        let date = read("/sys/devices/virtual/dmi/id/bios_date");
+        let date = match date.split('/').collect::<Vec<_>>()[..] {
+            [m, d, y] => format!(" from {y}-{m}-{d}"),
+            _ => String::new(),
+        };
+        s += &format!(", BIOS {bios}{date}");
+    }
+    s
 }
 
 fn uptime() -> String {
@@ -88,9 +192,27 @@ fn duration(secs: u64) -> String {
     }
 }
 
-fn packages() -> String {
-    let count = |p: &str| fs::read_dir(p).map(|d| d.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0);
-    let pacman = count("/var/lib/pacman/local");
+/// The pacman database's folders, one per package (name-version-release): how many, and the
+/// Plasma version from plasma-workspace's, which saves starting plasmashell to ask it.
+fn pacman() -> (usize, String) {
+    let Ok(d) = fs::read_dir("/var/lib/pacman/local") else { return (0, String::new()) };
+    let (mut n, mut plasma) = (0, String::new());
+    for e in d.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        n += 1;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(rest) = name.strip_prefix("plasma-workspace-") {
+            // 6.8.4-1.1: the version, then the release after the last dash
+            plasma = rest.rsplit_once('-').map_or(rest, |(v, _)| v).to_string();
+        }
+    }
+    (n, plasma)
+}
+
+fn packages(pacman: usize) -> String {
+    let count = |p: &str| fs::read_dir(p).map(|d| d.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).count()).unwrap_or(0);
     let flatpak = count("/var/lib/flatpak/app") + count(&format!("{}/.local/share/flatpak/app", env::var("HOME").unwrap_or_default()));
     let mut parts = Vec::new();
     if pacman > 0 {
@@ -102,13 +224,13 @@ fn packages() -> String {
     parts.join(", ")
 }
 
-fn desktop() -> String {
+fn desktop(plasma: &str) -> String {
     let de = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let session = env::var("XDG_SESSION_TYPE").unwrap_or_default();
-    let plasma = Command::new("plasmashell").arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().replace("plasmashell ", ""));
-    let de = match (de.as_str(), plasma) {
-        ("KDE", Some(v)) if !v.is_empty() => format!("KDE Plasma {v}"),
-        ("KDE", _) => "KDE Plasma".into(),
+    let plasma = if plasma.is_empty() && de == "KDE" { out_timeout("plasmashell", &["--version"], PROBE).replace("plasmashell ", "") } else { plasma.to_string() };
+    let de = match de.as_str() {
+        "KDE" if !plasma.is_empty() => format!("KDE Plasma {plasma}"),
+        "KDE" => "KDE Plasma".into(),
         _ => de,
     };
     match (de.is_empty(), session.is_empty()) {
@@ -121,12 +243,155 @@ fn desktop() -> String {
 fn cpu() -> String {
     let text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let name = text.lines().find_map(|l| l.strip_prefix("model name")?.split_once(':').map(|x| x.1.trim().to_string())).unwrap_or_default();
-    let name = name.replace(" Processor", "").replace("(R)", "").replace("(TM)", "");
-    let name = name.split(" with ").next().unwrap_or("").trim().to_string();
+    let name = cpu_name(&name);
     let threads = text.lines().filter(|l| l.starts_with("processor")).count();
     let ghz = read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").parse::<f64>().map(|k| format!(" up to {:.1} GHz", k / 1e6)).unwrap_or_default();
     let temp = hwmon_temp(&["k10temp", "coretemp", "zenpower"]).map(|t| format!(", {t:.0} °C")).unwrap_or_default();
     format!("{name}, {threads} threads{ghz}{temp}")
+}
+
+/// "AMD Ryzen 7 9700X 8-Core Processor" is an AMD Ryzen 7 9700X: the cores are said after it.
+fn cpu_name(raw: &str) -> String {
+    let name = raw.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    let name = name.split(" with ").next().unwrap_or("").split(" @ ").next().unwrap_or("");
+    name.split_whitespace()
+        .filter(|w| !w.eq_ignore_ascii_case("processor") && !w.eq_ignore_ascii_case("cpu") && !w.to_ascii_lowercase().ends_with("-core"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What the terminal is, with its version and, for Ghostty, the font it's set to.
+fn terminal() -> String {
+    let program = env::var("TERM_PROGRAM").ok();
+    let name = program.clone().unwrap_or_else(|| env::var("TERM").unwrap_or_default());
+    let mut s = name.clone();
+    if let Some(v) = env::var("TERM_PROGRAM_VERSION").ok().filter(|_| program.is_some()) {
+        s += &format!(" {}", v.split('-').next().unwrap_or(&v));
+    }
+    if name == "ghostty" {
+        let dir = env::var_os("XDG_CONFIG_HOME").map_or_else(|| super::jump::home().join(".config"), std::path::PathBuf::from).join("ghostty");
+        let font = ["config", "config.ghostty"].iter().find_map(|f| {
+            fs::read_to_string(dir.join(f)).ok()?.lines().find_map(|l| Some(l.trim().strip_prefix("font-family")?.trim_start().strip_prefix('=')?.trim().trim_matches('"').to_string()))
+        });
+        if let Some(f) = font.filter(|f| !f.is_empty()) {
+            s += &format!(", {f}");
+        }
+    }
+    s
+}
+
+/// The desktop's theme, icons and font, from KDE's settings or else GTK's; whatever is set.
+fn look() -> Vec<Item> {
+    let home = super::jump::home();
+    let kde = fs::read_to_string(home.join(".config/kdeglobals")).unwrap_or_default();
+    let gtk = fs::read_to_string(home.join(".config/gtk-3.0/settings.ini")).unwrap_or_default();
+    let ini = |text: &str, section: &str, key: &str| {
+        let mut on = section.is_empty();
+        for l in text.lines() {
+            if l.starts_with('[') {
+                on = section.is_empty() || l == format!("[{section}]");
+            } else if on && let Some(v) = l.strip_prefix(key).and_then(|r| r.trim_start().strip_prefix('=')) {
+                return v.trim().to_string();
+            }
+        }
+        String::new()
+    };
+    let pick = |a: String, b: String| if a.is_empty() { b } else { a };
+    let theme = pick(ini(&kde, "General", "ColorScheme"), ini(&gtk, "Settings", "gtk-theme-name"));
+    let icons = pick(ini(&kde, "Icons", "Theme"), ini(&gtk, "Settings", "gtk-icon-theme-name"));
+    // KDE writes "Noto Sans,10,-1,5,…"; GTK "Noto Sans,  10"
+    let font = pick(ini(&kde, "General", "font"), ini(&gtk, "Settings", "gtk-font-name"));
+    let font = match font.split(',').map(str::trim).collect::<Vec<_>>()[..] {
+        [name, size, ..] if !name.is_empty() => format!("{name} {size}"),
+        _ => font.trim().to_string(),
+    };
+    let mut parts = Vec::new();
+    if !theme.is_empty() {
+        parts.push(theme);
+    }
+    if !icons.is_empty() {
+        parts.push(format!("{icons} icons"));
+    }
+    let mut v = vec![item("system", '\u{f1fc}', "theme", parts.join(", "))];
+    v.push(item("system", '\u{f031}', "font", font));
+    v
+}
+
+/// The default sound output and its volume, from PipeWire.
+fn audio() -> Vec<Item> {
+    let (desc, vol) = thread::scope(|s| {
+        let d = s.spawn(|| out_timeout("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"], PROBE));
+        let v = s.spawn(|| out_timeout("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"], PROBE));
+        (d.join().unwrap_or_default(), v.join().unwrap_or_default())
+    });
+    let name = desc.lines().find_map(|l| l.trim().trim_start_matches("* ").strip_prefix("node.description = ").map(|v| v.trim_matches('"').to_string())).unwrap_or_default();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    // "Volume: 0.55" or "Volume: 0.30 [MUTED]"
+    let level = vol.strip_prefix("Volume:").and_then(|r| r.split_whitespace().next()?.parse::<f64>().ok());
+    let muted = vol.contains("MUTED");
+    let value = match level {
+        _ if muted => format!("{name}, muted"),
+        Some(l) => format!("{name}, {:.0}%", l * 100.0),
+        None => name,
+    };
+    vec![item("hardware", '\u{f028}', "audio", value)]
+}
+
+/// Batteries: a laptop's, and those of wireless mice and the like, with how full each is.
+fn batteries() -> Vec<Item> {
+    let mut v = Vec::new();
+    let mut found: Vec<_> = fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().map(|e| e.path()).collect();
+    found.sort();
+    for p in found {
+        let get = |f: &str| fs::read_to_string(p.join(f)).unwrap_or_default().trim().to_string();
+        if get("type") != "Battery" {
+            continue;
+        }
+        let device = get("scope") == "Device";
+        let name = if device { get("model_name") } else { String::new() };
+        let name = if name.is_empty() { if device { "a device".to_string() } else { "battery".to_string() } } else { name };
+        let status = get("status").to_lowercase();
+        let pct = get("capacity").parse::<f64>().ok();
+        let level = get("capacity_level").to_lowercase();
+        let mut value = name;
+        if pct.is_none() && !level.is_empty() && level != "unknown" {
+            value += &format!(", {level}");
+        }
+        if !status.is_empty() && status != "unknown" {
+            value += &format!(", {status}");
+        }
+        v.push(Item { group: "hardware", icon: '\u{f240}', label: "battery", value, bar: pct.map(|p| p / 100.0) });
+    }
+    v
+}
+
+/// The Wi-Fi network, when a wireless card is connected: its name, band and signal.
+fn wifi() -> Vec<Item> {
+    let mut v = Vec::new();
+    for e in fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.join("wireless").exists() || read(&p.join("operstate").to_string_lossy()) != "up" {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let link = out_timeout("iw", &["dev", &name, "link"], PROBE);
+        let field = |k: &str| link.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string())).unwrap_or_default();
+        let ssid = field("SSID:");
+        if ssid.is_empty() {
+            continue;
+        }
+        let band = field("freq:").split('.').next().and_then(|f| f.parse::<u32>().ok()).map_or(String::new(), |f| match f {
+            5925.. => ", 6 GHz".into(),
+            5000.. => ", 5 GHz".into(),
+            _ => ", 2.4 GHz".into(),
+        });
+        let signal = field("signal:");
+        let signal = if signal.is_empty() { String::new() } else { format!(", {signal}") };
+        v.push(item("network", '\u{f1eb}', "wifi", format!("{ssid} ({name}{band}{signal})")));
+    }
+    v
 }
 
 fn hwmon_temp(names: &[&str]) -> Option<f64> {
@@ -138,13 +403,23 @@ fn hwmon_temp(names: &[&str]) -> Option<f64> {
 }
 
 /// Display controllers on the PCI bus, named from the hwdata database (what lspci reads, without
-/// the 180 ms it takes to start), with their driver.
-fn gpus() -> Vec<String> {
+/// the 180 ms it takes to start), with their driver, temperature, how busy they are, and a bar
+/// for their memory.
+fn gpus() -> Vec<(String, Option<Item>)> {
+    // nvidia-smi starts in the background while pci.ids is read
+    let nv = thread::spawn(|| {
+        if !Path::new("/sys/module/nvidia").exists() {
+            return Vec::new();
+        }
+        let text = out_timeout("nvidia-smi", &["--query-gpu=pci.bus_id,temperature.gpu,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"], PROBE);
+        text.lines().map(|l| l.split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>()).filter(|f| f.len() == 5).collect()
+    });
     let ids = fs::read_to_string("/usr/share/hwdata/pci.ids").unwrap_or_default();
     let get = |p: &Path, f: &str| fs::read_to_string(p.join(f)).unwrap_or_default().trim().trim_start_matches("0x").to_string();
     let mut found: Vec<_> = fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| get(p, "class").starts_with("03")).collect();
     found.sort();
-    let mut names: Vec<String> = found
+    let nv_rows = nv.join().unwrap_or_default();
+    let mut names: Vec<(String, Option<Item>)> = found
         .iter()
         .map(|p| {
             let (vendor, model) = pci_name(&ids, &get(p, "vendor"), &get(p, "device"));
@@ -154,7 +429,6 @@ fn gpus() -> Vec<String> {
             let built_in = vendor == "AMD" && (short.ends_with('M') || model.contains("Granite") || model.contains("Raphael"));
             let driver = fs::read_link(p.join("driver")).ok().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
             let version = if driver == "nvidia" { read("/sys/module/nvidia/version") } else { String::new() };
-            let vram = get(p, "mem_info_vram_total").parse::<f64>().ok().map(|b| format!(", {:.0} GiB", b / 1073741824.0).replace(", 1 GiB", ", 1 GiB").replace(", 0 GiB", ", 512 MiB")).unwrap_or_default();
             let mut s = format!("{vendor} {short}");
             if built_in {
                 s += " (built in)";
@@ -162,11 +436,47 @@ fn gpus() -> Vec<String> {
             if !driver.is_empty() {
                 s += &format!(", {driver} {version}");
             }
-            s.trim().to_string() + &vram
+            let mut s = s.trim().to_string();
+            // NVIDIA says through nvidia-smi, matched by bus address; AMD through sysfs
+            let bus = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let smi = nv_rows.iter().find(|f| f[0].to_lowercase().ends_with(&bus));
+            let num = |x: &str| x.parse::<f64>().ok();
+            let (temp, busy, used, total) = match smi {
+                Some(f) => (num(&f[1]), num(&f[2]), num(&f[3]).map(|m| m * 1048576.0), num(&f[4]).map(|m| m * 1048576.0)),
+                None => (
+                    amd_temp(p),
+                    num(&get(p, "gpu_busy_percent")),
+                    num(&get(p, "mem_info_vram_used")),
+                    num(&get(p, "mem_info_vram_total")),
+                ),
+            };
+            if let Some(t) = temp {
+                s += &format!(", {t:.0} °C");
+            }
+            if let Some(b) = busy {
+                s += &format!(", {b:.0}% busy");
+            }
+            let vram = total.filter(|t| *t > 0.0).map(|t| {
+                let used = used.unwrap_or(0.0);
+                Item { group: "hardware", icon: ' ', label: "vram", value: format!("{} of {}", gib(used), gib(t)), bar: Some(used / t) }
+            });
+            (s, vram)
         })
         .collect();
-    names.sort_by_key(|g| g.contains("built in"));
+    names.sort_by_key(|g| g.0.contains("built in"));
     names
+}
+
+/// An AMD card's temperature, from the hwmon folder under its PCI device.
+fn amd_temp(dev: &Path) -> Option<f64> {
+    let hw = fs::read_dir(dev.join("hwmon")).ok()?.flatten().next()?.path();
+    fs::read_to_string(hw.join("temp1_input")).ok()?.trim().parse::<f64>().ok().map(|m| m / 1000.0)
+}
+
+/// Bytes as GiB, or MiB under one.
+fn gib(b: f64) -> String {
+    let g = b / 1073741824.0;
+    if g >= 1.0 { format!("{g:.1} GiB").replace(".0 GiB", " GiB") } else { format!("{:.0} MiB", b / 1048576.0) }
 }
 
 fn pci_name(ids: &str, vendor: &str, device: &str) -> (String, String) {
@@ -253,8 +563,10 @@ struct Screen {
 }
 
 fn kscreen() -> HashMap<String, Screen> {
-    let Ok(out) = Command::new("kscreen-doctor").arg("-o").output() else { return HashMap::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
+    if env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| !d.contains("KDE")) {
+        return HashMap::new();
+    }
+    let text = out_timeout("kscreen-doctor", &["-o"], PROBE);
     let mut map = HashMap::new();
     let mut cur: Option<(String, Screen)> = None;
     for raw in text.lines() {
@@ -380,7 +692,14 @@ fn addresses() -> Vec<String> {
             }
             let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
             let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            out.push(format!("{ip} ({name})"));
+            // a wired link's speed, as the card negotiated it
+            let speed = fs::read_to_string(format!("/sys/class/net/{name}/speed")).ok().and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0);
+            let speed = match speed {
+                Some(m) if m >= 1000 => format!(", {} Gb/s", format!("{:.1}", m as f64 / 1000.0).trim_end_matches(".0")),
+                Some(m) => format!(", {m} Mb/s"),
+                None => String::new(),
+            };
+            out.push(format!("{ip} ({name}{speed})"));
         }
         libc::freeifaddrs(ifap);
     }
@@ -446,6 +765,7 @@ mod mac {
             item("system", '\u{f120}', "terminal", env::var("TERM_PROGRAM").unwrap_or_else(|_| env::var("TERM").unwrap_or_default())),
             item("system", '\u{f1ab}', "language", env::var("LANG").unwrap_or_default()),
             item("hardware", '\u{f2db}', "cpu", cpu()),
+            load(),
         ];
         if full {
             let (gpus, screens) = displays();
@@ -455,10 +775,30 @@ mod mac {
         } else {
             v.extend(memory());
         }
+        v.extend(battery());
         v.extend(disks());
         v.extend(super::addresses().into_iter().map(|a| item("network", '\u{f0ac}', "local ip", a)));
         v.retain(|i| !i.value.is_empty());
         v
+    }
+
+    /// The load averages; macOS doesn't say how busy the CPU is without sampling it.
+    fn load() -> Item {
+        let mut avg = [0f64; 3];
+        let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
+        let value = if n == 3 { format!("{:.2} · {:.2} · {:.2}", avg[0], avg[1], avg[2]) } else { String::new() };
+        Item { group: "hardware", icon: '\u{f4bc}', label: "load", value, bar: None }
+    }
+
+    /// The laptop's battery, from pmset: "-InternalBattery-0 (id=…)", a tab, "87%; discharging; 4:12 remaining".
+    fn battery() -> Vec<Item> {
+        let text = super::out_timeout("pmset", &["-g", "batt"], super::PROBE);
+        let Some(line) = text.lines().find(|l| l.contains("InternalBattery")) else { return Vec::new() };
+        let Some(rest) = line.split('\t').nth(1) else { return Vec::new() };
+        let parts: Vec<&str> = rest.split(';').map(str::trim).collect();
+        let pct = parts.first().and_then(|p| p.trim_end_matches('%').parse::<f64>().ok());
+        let value = parts.get(1).map_or(String::new(), |s| s.to_string());
+        vec![Item { group: "hardware", icon: '\u{f240}', label: "battery", value: if value.is_empty() { "battery".into() } else { value }, bar: pct.map(|p| p / 100.0) }]
     }
 
     fn uptime() -> String {
@@ -659,4 +999,14 @@ pub fn ansi(lines: &[Line]) -> String {
         out += "\n";
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cpu_names_lose_the_noise() {
+        assert_eq!(super::cpu_name("AMD Ryzen 7 9700X 8-Core Processor"), "AMD Ryzen 7 9700X");
+        assert_eq!(super::cpu_name("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz"), "Intel Core i7-8700K");
+        assert_eq!(super::cpu_name("AMD Ryzen 9 7940HS w/ Radeon 780M Graphics"), "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics");
+    }
 }

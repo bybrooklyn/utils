@@ -188,7 +188,8 @@ struct App {
     tty_cmd: Option<Command>,
     tty_wait: bool,
     cfg: config::Config,
-    sys: Option<Vec<Line<'static>>>,
+    sys: Option<Vec<Line<'static>>>, // this machine, for the ? screen
+    sys_rx: Option<mpsc::Receiver<Vec<Line<'static>>>>, // while it's being found out
     help_scroll: usize,
     intro: Option<Instant>,
     cascade: Option<Instant>,
@@ -468,6 +469,7 @@ impl App {
             tty_wait: false,
             cfg,
             sys: None,
+            sys_rx: None,
             help_scroll: 0,
             intro: None,
             cascade: None,
@@ -525,6 +527,7 @@ impl App {
             || self.msg.is_some()
             || self.git_rx.is_some()
             || self.reading.is_some()
+            || self.sys_rx.is_some()
             || !self.walking.is_empty()
             || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
             || matches!(self.mode, Mode::Jump { .. })
@@ -1633,7 +1636,17 @@ impl App {
                 self.answer = Some(format!("{here}\n{cmd}"));
                 self.done = true;
             }
-            Action::Help => self.mode = Mode::Help,
+            Action::Help => {
+                self.mode = Mode::Help;
+                // this machine's card, found out on the side: some of it means running programs
+                if self.sys.is_none() && self.sys_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    thread::spawn(move || {
+                        let _ = tx.send(sysinfo::lines(&sysinfo::all(false), true));
+                    });
+                    self.sys_rx = Some(rx);
+                }
+            }
             Action::Full => self.toggle_full = true,
             Action::OpenWith => match self.selected() {
                 Some(e) if !e.dir => self.open(e.path.clone(), true),
@@ -2134,7 +2147,11 @@ impl App {
     /// The ? screen: the wordmark with this machine beside it (or under it when it's narrow), then
     /// the chords in groups and the keys, each as a little key cap.
     fn help_lines(&mut self, width: usize) -> Vec<Line<'static>> {
-        let info = self.sys.get_or_insert_with(|| sysinfo::lines(&sysinfo::all(false), true)).clone();
+        if let Some(lines) = self.sys_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sys = Some(lines);
+            self.sys_rx = None;
+        }
+        let info = self.sys.clone().unwrap_or_else(|| vec![Line::from("looking at this machine…".fg(pal::DIM))]);
         let indent = |l: Line<'static>, n: usize| {
             let mut spans = vec![Span::raw(" ".repeat(n))];
             spans.extend(l.spans);

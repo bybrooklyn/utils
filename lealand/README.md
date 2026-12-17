@@ -80,7 +80,7 @@ The first run writes `~/.config/lealand/lealand.toml` with every setting and a c
 
 ## ll fetch
 
-`ll fetch` prints this machine like fastfetch without the logo, in groups: the system (OS, board, kernel, uptime, packages, desktop, shell, terminal, language), the hardware (CPU with its top clock and temperature, each GPU with its driver, memory and swap with bars), each monitor by the name in its EDID with its resolution, refresh rate, scale and HDR from KDE, each disk with a bar and its filesystem, and the local IP addresses. It takes well under a tenth of a second. The `?` screen shows the same card beside the wordmark.
+`ll fetch` prints this machine like fastfetch without the logo, in groups: the system (OS, board and BIOS, kernel, uptime, packages, desktop, theme, icons and font, shell, terminal with its version and font, language), the hardware (CPU with its top clock and temperature, how busy it is with the load averages and how many processes run, each GPU with its driver, temperature, how busy it is and a bar for its memory, memory and swap with bars, batteries, a wireless mouse's too, and the sound output with its volume), each monitor by the name in its EDID with its resolution, refresh rate, scale and HDR from KDE, each disk with a bar and its filesystem, and the network (local IP addresses with each wired link's speed, and the Wi-Fi network when there is one). The slow parts (nvidia-smi, wpctl, kscreen-doctor, iw) run at the same time, and one that hangs is left out after 0.8 seconds, so it takes well under a tenth of a second. The `?` screen shows the same card beside the wordmark, filled in as soon as it's ready.
 
 ## Starting up
 
