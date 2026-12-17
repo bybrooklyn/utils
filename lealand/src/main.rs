@@ -8,6 +8,7 @@ mod icons;
 mod jump;
 mod logo;
 mod markdown;
+mod opens;
 mod pictures;
 mod platform;
 mod preview;
@@ -83,7 +84,7 @@ enum Mode {
     Browse,
     Help,
     Jump { q: String, at: Instant, sel: usize, hits: Vec<PathBuf> },
-    Pick { file: PathBuf, mime: String, apps: Vec<apps::App>, handles: usize, filter: String, sel: usize, current: Option<PathBuf>, more: bool },
+    Pick { file: PathBuf, mime: String, apps: Vec<apps::App>, handles: usize, used: Vec<(usize, usize)>, filter: String, sel: usize, current: Option<PathBuf>, more: bool },
     Name { text: String, then: Option<String> },
     Cmd { text: String, back: usize },
     Confirm(PathBuf),
@@ -578,7 +579,7 @@ impl App {
             Mode::Menu { items, .. } => self.entries.len().max((items.len() + 2).saturating_sub(CHROME as usize)),
             Mode::Help | Mode::View { .. } => 999, // as tall as the terminal
             Mode::Jump { .. } => self.entries.len().max(8),
-            Mode::Pick { apps, handles, filter, more, .. } => pick_rows(apps, *handles, filter, *more).len().clamp(3, 16),
+            Mode::Pick { apps, handles, used, filter, more, .. } => pick_rows(apps, *handles, used, filter, *more).len().clamp(3, 16),
         };
         let cap = if matches!(self.mode, Mode::Help | Mode::View { .. }) { terminal::size().map_or(24, |s| s.1) } else { self.max_height() };
         (want as u16 + CHROME).min(cap)
@@ -1224,8 +1225,8 @@ impl App {
                     _ => self.mode = Mode::Browse,
                 }
             }
-            Mode::Pick { file, mime, apps, handles, filter, sel, more, .. } => {
-                let rows = pick_rows(apps, *handles, filter, *more);
+            Mode::Pick { file, mime, apps, handles, used, filter, sel, more, current } => {
+                let rows = pick_rows(apps, *handles, used, filter, *more);
                 let step = |from: usize, down: bool| {
                     let mut i = from;
                     loop {
@@ -1240,25 +1241,25 @@ impl App {
                 match (ch, combo) {
                     (Some(c), _) => {
                         filter.push(c);
-                        *sel = first_choice(&pick_rows(apps, *handles, filter, *more));
+                        *sel = first_choice(&pick_rows(apps, *handles, used, filter, *more));
                     }
                     (_, key!(backspace)) => {
                         filter.pop();
-                        *sel = first_choice(&pick_rows(apps, *handles, filter, *more));
+                        *sel = first_choice(&pick_rows(apps, *handles, used, filter, *more));
                     }
                     (_, key!(up)) => *sel = step(*sel, false),
                     (_, key!(down)) => *sel = step(*sel, true),
                     (_, key!(enter) | key!(right) | key!(tab)) => match rows.get(*sel) {
                         Some(PickRow::More(_)) => *more = true,
                         Some(&PickRow::App(i)) => {
-                            let (a, f) = (apps[i].clone(), file.clone());
+                            let (a, f, m) = (apps[i].clone(), file.clone(), mime.clone());
                             let once = combo == key!(tab);
                             if !once {
-                                config::set_opener(mime, &a.path);
-                                self.cfg.openers.insert(mime.clone(), a.path.clone());
+                                config::set_opener(&m, &a.path);
+                                self.cfg.openers.insert(m.clone(), a.path.clone());
                             }
                             self.mode = Mode::Browse;
-                            self.launch(&a, &f);
+                            self.launch(&a, &f, &m);
                             if once && self.msg.is_none() {
                                 self.flash(format!("opened in {} just this once", a.name));
                             }
@@ -1267,11 +1268,19 @@ impl App {
                     },
                     (_, key!(esc) | key!(left)) => self.mode = Mode::Browse,
                     (_, key!(delete)) => {
-                        let m = mime.clone();
-                        config::forget_opener(&m);
-                        self.cfg.openers.remove(&m);
-                        self.mode = Mode::Browse;
-                        self.flash(format!("forgot the app for {m}; the next open asks"));
+                        // forgets the app on this row for this kind of file: picked with Enter,
+                        // and learned from using it
+                        let Some(&PickRow::App(i)) = rows.get(*sel) else { return };
+                        let (m, a) = (mime.clone(), apps[i].clone());
+                        if current.as_ref() == Some(&a.path) {
+                            config::forget_opener(&m);
+                            self.cfg.openers.remove(&m);
+                            *current = None;
+                        }
+                        opens::forget(&m, &a.path);
+                        used.retain(|u| u.0 != i);
+                        *sel = first_choice(&pick_rows(apps, *handles, used, filter, *more));
+                        self.flash(format!("forgot {} for {m}", a.name));
                     }
                     _ => {}
                 }
@@ -2124,10 +2133,11 @@ impl App {
                 }
             }
             Action::Full => self.toggle_full = true,
-            Action::OpenWith => match self.selected() {
-                Some(e) if !e.dir => self.open(e.path.clone(), true),
-                _ => self.flash("op opens a file with another app; this is a folder"),
-            },
+            Action::OpenWith => {
+                if let Some(e) = self.selected() {
+                    self.open(e.path.clone(), true);
+                }
+            }
             Action::Mkdir(then) => self.mode = Mode::Name { text: String::new(), then },
             Action::Trash => {
                 if let Some(e) = self.selected() {
@@ -2183,17 +2193,36 @@ impl App {
         true
     }
 
-    /// Opens a file with the app picked for its type, or asks which app that should be.
+    /// Opens a file (or with op, a folder) with the app picked for its type, or the one you've
+    /// used most for that kind of file, or asks which app that should be.
     fn open(&mut self, file: PathBuf, ask: bool) {
         let mime = apps::mime(&file);
         if !ask
-            && let Some(a) = self.cfg.openers.get(&mime).and_then(|p| apps::parse(p)) {
-                self.launch(&a, &file);
-                if self.msg.is_none() {
-                    self.flash(format!("opened in {}, op picks another", a.name));
-                }
-                return;
+            && let Some(a) = self.cfg.openers.get(&mime).and_then(|p| apps::parse(p))
+        {
+            self.launch(&a, &file, &mime);
+            if self.msg.is_none() {
+                self.flash(format!("opened in {}, op picks another", a.name));
             }
+            return;
+        }
+        let ext = opens::ending(&file);
+        let standing = opens::standings(&mime, &apps::ancestors(&mime), &ext, &self.cfg.openers);
+        if !ask
+            && let Some((path, s)) = opens::best(&standing)
+            && let Some(a) = apps::parse(&path)
+        {
+            self.launch(&a, &file, &mime);
+            if self.msg.is_none() {
+                let why = match &s.endings[..] {
+                    [] => String::new(),
+                    [one] => format!(" (you use it for .{one})"),
+                    [one, two, ..] => format!(" (you use it for .{one} and .{two})"),
+                };
+                self.flash(format!("opened in {}{why}, op picks another", a.name));
+            }
+            return;
+        }
         if !ask && cfg!(target_os = "macos") {
             // a Mac has a default app for everything; op picks a different one
             let mut c = Command::new("open");
@@ -2207,12 +2236,20 @@ impl App {
         if apps.is_empty() {
             return self.flash("no apps found");
         }
+        // the apps you've used for this kind of file, best first
+        let mut used: Vec<(usize, f64, usize)> = apps.iter().enumerate().filter_map(|(i, a)| standing.get(&a.path).map(|s| (i, s.score, s.uses))).collect();
+        used.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let used: Vec<(usize, usize)> = used.into_iter().map(|(i, _, n)| (i, n)).collect();
         let current = self.cfg.openers.get(&mime).cloned();
-        let sel = first_choice(&pick_rows(&apps, handles, "", handles == 0));
-        self.mode = Mode::Pick { file, mime, apps, handles, filter: String::new(), sel, current, more: handles == 0 };
+        let sel = first_choice(&pick_rows(&apps, handles, &used, "", handles == 0));
+        self.mode = Mode::Pick { file, mime, apps, handles, used, filter: String::new(), sel, current, more: handles == 0 };
     }
 
-    fn launch(&mut self, a: &apps::App, file: &Path) {
+    /// Opens a file with an app, and remembers that it did, for learning.
+    fn launch(&mut self, a: &apps::App, file: &Path, mime: &str) {
+        if !a.path.as_os_str().is_empty() {
+            opens::record(mime, &opens::ending(file), &a.path);
+        }
         let mut c = apps::command(a, file);
         c.current_dir(&self.dir);
         if a.terminal {
@@ -2561,15 +2598,17 @@ impl App {
                     lines.push(l);
                 }
             }
-            Mode::Pick { file, mime, apps, handles, filter, sel, current, more } => {
+            Mode::Pick { file, mime, apps, handles, used, filter, sel, current, more } => {
                 let name = file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
                 left = Line::from(vec!["   open ".fg(pal::TEXT), name.fg(pal::TEXT).bold(), " with".fg(pal::TEXT)]);
-                right = if filter.is_empty() {
+                right = if let Some((m, _)) = &self.msg {
+                    Line::from(format!("{m} ").fg(pal::AMBER))
+                } else if filter.is_empty() {
                     Line::from(format!("{mime} ").fg(pal::DIM))
                 } else {
                     Line::from(vec!["search ".fg(pal::DIM), filter.clone().fg(pal::AMBER).bold(), "▏ ".fg(pal::AMBER)])
                 };
-                let list = pick_rows(apps, *handles, filter, *more);
+                let list = pick_rows(apps, *handles, used, filter, *more);
                 let name_w = list.iter().filter_map(|r| if let PickRow::App(i) = r { Some(apps[*i].name.chars().count()) } else { None }).max().unwrap_or(0).min(28);
                 let start = sel.saturating_sub(rows.saturating_sub(2));
                 for (row, item) in list.iter().enumerate().skip(start).take(rows) {
@@ -2587,6 +2626,9 @@ impl App {
                             }
                             if current.as_ref() == Some(&a.path) {
                                 spans.push("   current".fg(pal::AMBER));
+                            }
+                            if let Some((_, n)) = used.iter().find(|u| u.0 == *i).filter(|u| u.1 > 0) {
+                                spans.push(format!("   used {n}×").fg(pal::DIM));
                             }
                             if a.terminal {
                                 spans.push("   terminal".fg(pal::LINK));
@@ -2868,7 +2910,7 @@ impl App {
         let say = match &self.mode {
             Mode::Jump { .. } => "tab or enter goes  ·  ↑ ↓ picks  ·  esc cancels".to_string(),
             Mode::Cmd { .. } => "cd somewhere, or any shell command here  ·  tab completes  ·  ↑ ↓ earlier ones  ·  esc".to_string(),
-            Mode::Pick { .. } => "enter opens and remembers  ·  tab just this once  ·  del forgets  ·  esc".to_string(),
+            Mode::Pick { .. } => "enter opens and remembers  ·  tab just this once  ·  del forgets the app for this kind of file  ·  esc".to_string(),
             Mode::Menu { .. } => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
             Mode::Help => "↑ ↓ scroll  ·  any other key closes  ·  chords in ~/.config/lealand/lealand.csv, settings in lealand.toml".to_string(),
             _ if !self.pending.is_empty() => return self.chord_hints(),
@@ -3174,9 +3216,9 @@ enum PickRow {
     More(usize),
 }
 
-/// The picker's rows: the apps for this kind of file, then the rest folded into one row until
-/// you open it or search.
-fn pick_rows(apps: &[apps::App], handles: usize, filter: &str, more: bool) -> Vec<PickRow> {
+/// The picker's rows: the apps you've used for this kind of file, then the apps made for it,
+/// then the rest folded into one row until you open it or search.
+fn pick_rows(apps: &[apps::App], handles: usize, used: &[(usize, usize)], filter: &str, more: bool) -> Vec<PickRow> {
     let f = filter.to_lowercase();
     let hit = |i: &usize| {
         let a = &apps[*i];
@@ -3192,13 +3234,20 @@ fn pick_rows(apps: &[apps::App], handles: usize, filter: &str, more: bool) -> Ve
         let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).collect();
         !(name.starts_with(&f) || initials.starts_with(&f) || a.exec.to_lowercase().starts_with(&f))
     };
-    let mut mine: Vec<usize> = (0..handles).filter(hit).collect();
-    let mut rest: Vec<usize> = (handles..apps.len()).filter(hit).collect();
+    let is_used = |i: &usize| used.iter().any(|u| u.0 == *i);
+    let mut yours: Vec<usize> = used.iter().map(|u| u.0).filter(hit).collect();
+    let mut mine: Vec<usize> = (0..handles).filter(|i| !is_used(i)).filter(hit).collect();
+    let mut rest: Vec<usize> = (handles..apps.len()).filter(|i| !is_used(i)).filter(hit).collect();
     if !f.is_empty() {
+        yours.sort_by_key(rank);
         mine.sort_by_key(rank);
         rest.sort_by_key(rank);
     }
     let mut rows = Vec::new();
+    if !yours.is_empty() {
+        rows.push(PickRow::Heading("you use".into()));
+        rows.extend(yours.into_iter().map(PickRow::App));
+    }
     if !mine.is_empty() {
         rows.push(PickRow::Heading("made for this kind of file".into()));
         rows.extend(mine.into_iter().map(PickRow::App));

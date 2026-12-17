@@ -1,11 +1,16 @@
 //! "Open with": the installed apps for a file's type, and the one you picked for that type.
-//! On Linux they're the .desktop files; on macOS, the .app bundles in the usual folders.
+//! On Linux they're the .desktop files; on macOS, the .app bundles in the usual folders. A file's
+//! type comes from the shared MIME database's file names, read here rather than by asking
+//! xdg-mime, and each type knows what it's a kind of (TOML is a kind of plain text), so the
+//! apps for plain text are offered for it too.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -18,47 +23,235 @@ pub struct App {
     mimes: Vec<String>,
 }
 
+/// The shared MIME database: file names to types, and what each type is a kind of.
+#[derive(Default)]
+struct Db {
+    literal: HashMap<String, (u32, String)>, // whole names, like Makefile
+    ext: HashMap<String, (u32, String)>,     // what follows a dot, lowercase: rs, tar.gz
+    ext_cs: HashMap<String, (u32, String)>,  // the same where case matters: C, H
+    globs: Vec<(u32, String, String)>,       // anything else: weight, pattern, type
+    parents: HashMap<String, Vec<String>>,
+    aliases: HashMap<String, String>,
+}
+
+fn mime_dirs() -> Vec<PathBuf> {
+    let home = super::jump::home();
+    let data = env::var_os("XDG_DATA_DIRS").map_or("/usr/local/share:/usr/share".into(), |s| s.to_string_lossy().into_owned());
+    let mut v = vec![env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from).join("mime")];
+    v.extend(data.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join("mime")));
+    v
+}
+
+fn db() -> &'static Db {
+    static DB: OnceLock<Db> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut d = Db::default();
+        let better = |map: &mut HashMap<String, (u32, String)>, k: String, w: u32, m: &str| {
+            if map.get(&k).is_none_or(|(old, _)| w > *old) {
+                map.insert(k, (w, m.to_string()));
+            }
+        };
+        // the user's own folder first; a type is taken from the first place that says it
+        for dir in mime_dirs().iter().rev() {
+            for line in fs::read_to_string(dir.join("globs2")).unwrap_or_default().lines() {
+                if line.starts_with('#') {
+                    continue;
+                }
+                let mut f = line.splitn(4, ':');
+                let (Some(w), Some(m), Some(g)) = (f.next().and_then(|w| w.parse::<u32>().ok()), f.next(), f.next()) else { continue };
+                let cs = f.next().is_some_and(|fl| fl.split(',').any(|x| x == "cs"));
+                let wild = |s: &str| s.contains(['*', '?', '['] as [char; 3]);
+                match g.strip_prefix("*.") {
+                    Some(ext) if !wild(ext) && cs => better(&mut d.ext_cs, ext.to_string(), w, m),
+                    Some(ext) if !wild(ext) => better(&mut d.ext, ext.to_lowercase(), w, m),
+                    _ if !wild(g) => better(&mut d.literal, g.to_string(), w, m),
+                    _ => d.globs.push((w, g.to_string(), m.to_string())),
+                }
+            }
+            for line in fs::read_to_string(dir.join("subclasses")).unwrap_or_default().lines() {
+                if let Some((child, parent)) = line.split_once(' ') {
+                    let v = d.parents.entry(child.to_string()).or_default();
+                    if !v.iter().any(|p| p == parent) {
+                        v.push(parent.to_string());
+                    }
+                }
+            }
+            for line in fs::read_to_string(dir.join("aliases")).unwrap_or_default().lines() {
+                if let Some((alias, canon)) = line.split_once(' ') {
+                    d.aliases.insert(alias.to_string(), canon.to_string());
+                }
+            }
+        }
+        d
+    })
+}
+
+/// The type's usual name, when it's one of the names it goes by.
+pub fn canonical(m: &str) -> String {
+    db().aliases.get(m).cloned().unwrap_or_else(|| m.to_string())
+}
+
+/// What a type is a kind of, nearest first: application/toml is text/plain, image/svg+xml is
+/// application/xml and then text/plain. Every text/ type is plain text; nothing counts as the
+/// catch-all application/octet-stream.
+pub fn ancestors(m: &str) -> Vec<String> {
+    let d = db();
+    let mut out: Vec<String> = Vec::new();
+    let mut queue = vec![canonical(m)];
+    while let Some(t) = queue.pop() {
+        for p in d.parents.get(&t).into_iter().flatten() {
+            let p = canonical(p);
+            if p != "application/octet-stream" && p != canonical(m) && !out.contains(&p) {
+                out.push(p.clone());
+                queue.insert(0, p);
+            }
+        }
+    }
+    if m.starts_with("text/") && m != "text/plain" && !out.iter().any(|p| p == "text/plain") {
+        out.push("text/plain".into());
+    }
+    out
+}
+
+/// A shell-style pattern with * and ? (and [abc]) against a name.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    match (p.first(), s.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+        (Some(b'?'), Some(_)) => glob(&p[1..], &s[1..]),
+        (Some(b'['), Some(c)) => match p.iter().position(|&b| b == b']') {
+            Some(end) => p[1..end].contains(c) && glob(&p[end + 1..], &s[1..]),
+            None => false,
+        },
+        (Some(a), Some(b)) => a == b && glob(&p[1..], &s[1..]),
+        _ => false,
+    }
+}
+
+/// A file's type by its name, from the MIME database; None when the name doesn't say.
+fn by_name(name: &str) -> Option<String> {
+    let d = db();
+    if let Some((_, m)) = d.literal.get(name) {
+        return Some(m.clone());
+    }
+    // the longest ending that's known: .tar.gz before .gz
+    let lower = name.to_lowercase();
+    for (i, _) in name.match_indices('.') {
+        if let Some((_, m)) = d.ext_cs.get(&name[i + 1..]).or_else(|| d.ext.get(&lower[i + 1..])) {
+            return Some(m.clone());
+        }
+    }
+    d.globs.iter().filter(|(_, g, _)| glob(g.as_bytes(), name.as_bytes()) || glob(g.to_lowercase().as_bytes(), lower.as_bytes())).max_by_key(|(w, g, _)| (*w, g.len())).map(|(_, _, m)| m.clone())
+}
+
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A file's type: inode/directory for a folder, by its name when the name says, or else by
+/// what's in it (file(1) looks).
 pub fn mime(file: &Path) -> String {
-    let f = file.to_string_lossy();
-    (if cfg!(target_os = "macos") { None } else { run("xdg-mime", &["query", "filetype", &f]) })
-        .or_else(|| run("file", &["-b", "--mime-type", "--", &f]))
+    if file.is_dir() {
+        return "inode/directory".into();
+    }
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let named = if cfg!(target_os = "macos") { None } else { by_name(&name) };
+    named
+        .or_else(|| run("file", &["-b", "--mime-type", "--", &file.to_string_lossy()]))
+        .map(|m| canonical(&m))
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-fn dirs() -> Vec<PathBuf> {
-    let home = super::jump::home();
-    let data = env::var_os("XDG_DATA_DIRS").map_or("/usr/local/share:/usr/share".into(), |s| s.to_string_lossy().into_owned());
-    let mut v = vec![home.join(".local/share/applications"), home.join(".local/share/flatpak/exports/share/applications")];
-    v.extend(data.split(':').map(|d| Path::new(d).join("applications")));
-    v.push("/var/lib/flatpak/exports/share/applications".into());
-    v
+/// The apps lists (mimeapps.list) say for types: the default for each, and apps added to them.
+/// The user's own files come first; the first to name a default wins.
+struct Lists {
+    defaults: HashMap<String, Vec<String>>,
+    added: HashMap<String, Vec<String>>,
 }
 
-/// Every app, the ones that say they handle `mime` first (the system default at the very top).
-/// The number is how many of them handle it.
-pub fn list(mime: &str, file: &Path) -> (Vec<App>, usize) {
-    if cfg!(target_os = "macos") {
-        return list_bundles(mime, file);
+fn lists() -> Lists {
+    let home = super::jump::home();
+    let config = env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let data = env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+    let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    let mut files: Vec<PathBuf> = desktop.split(':').filter(|d| !d.is_empty()).map(|d| config.join(format!("{d}-mimeapps.list"))).collect();
+    files.extend([config.join("mimeapps.list"), "/etc/xdg/mimeapps.list".into(), data.join("applications/mimeapps.list"), "/usr/share/applications/mimeapps.list".into()]);
+    let (mut defaults, mut added): (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) = Default::default();
+    for f in files {
+        let mut section = String::new();
+        for line in fs::read_to_string(f).unwrap_or_default().lines() {
+            if line.starts_with('[') {
+                section = line.to_string();
+                continue;
+            }
+            let Some((m, ids)) = line.split_once('=') else { continue };
+            let ids = ids.split(';').filter(|i| !i.is_empty()).map(String::from);
+            match section.as_str() {
+                "[Default Applications]" => {
+                    defaults.entry(canonical(m.trim())).or_insert_with(|| ids.collect());
+                }
+                "[Added Associations]" => added.entry(canonical(m.trim())).or_default().extend(ids),
+                _ => {}
+            }
+        }
     }
-    let default = run("xdg-mime", &["query", "default", mime]);
+    Lists { defaults, added }
+}
+
+/// Every app's .desktop file, read once a minute at most.
+fn all_apps() -> Vec<App> {
+    static CACHE: Mutex<Option<(Instant, Vec<App>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((_, apps)) = c.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+        return apps.clone();
+    }
     let mut seen = HashSet::new();
-    let mut all: Vec<App> = dirs()
+    let apps: Vec<App> = dirs()
         .iter()
         .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".desktop") && seen.insert(e.file_name()))
         .filter_map(|e| parse(&e.path()))
         .collect();
+    *c = Some((Instant::now(), apps.clone()));
+    apps
+}
+
+fn dirs() -> Vec<PathBuf> {
+    let home = super::jump::home();
+    let data = env::var_os("XDG_DATA_DIRS").map_or("/usr/local/share:/usr/share".into(), |s| s.to_string_lossy().into_owned());
+    let data_home = env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
+    let mut v = vec![data_home.join("applications"), home.join(".local/share/flatpak/exports/share/applications")];
+    v.extend(data.split(':').map(|d| Path::new(d).join("applications")));
+    v.push("/var/lib/flatpak/exports/share/applications".into());
+    v
+}
+
+/// Every app, the ones made for `mime` first (the system default at the very top). An app is
+/// made for it when it says it handles the type, something the type is a kind of (an editor for
+/// plain text handles TOML), or the whole family (image/*), or when mimeapps.list adds it. The
+/// number is how many of them handle it.
+pub fn list(mime: &str, file: &Path) -> (Vec<App>, usize) {
+    if cfg!(target_os = "macos") {
+        return list_bundles(mime, file);
+    }
+    let mime = canonical(mime);
+    let mut kinds = vec![mime.clone()];
+    kinds.extend(ancestors(&mime));
     let family = format!("{}/*", mime.split('/').next().unwrap_or(""));
-    let handles = |a: &App| a.mimes.iter().any(|m| m == mime || *m == family || (mime.starts_with("text/") && m == "text/plain"));
-    let rank = |a: &App| {
-        let is_default = default.as_deref() == a.path.file_name().and_then(|n| n.to_str());
-        (!is_default, !handles(a), a.name.to_lowercase())
-    };
+    let l = lists();
+    let id = |a: &App| a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let added: HashSet<String> = kinds.iter().flat_map(|k| l.added.get(k).into_iter().flatten().cloned()).collect();
+    let handles = |a: &App| added.contains(&id(a)) || a.mimes.iter().any(|m| *m == family || kinds.contains(&canonical(m)));
+    let mut all = all_apps();
+    // the default for this type, or the nearest kind it is that has one, among apps that are here
+    let default = kinds
+        .iter()
+        .flat_map(|k| l.defaults.get(k).into_iter().flatten())
+        .find(|d| all.iter().any(|a| id(a) == **d))
+        .cloned()
+        .or_else(|| run("xdg-mime", &["query", "default", &mime]));
+    let rank = |a: &App| (default.as_deref() != Some(id(a).as_str()), !handles(a), a.name.to_lowercase());
     all.sort_by_cached_key(rank);
     let n = all.iter().filter(|a| handles(a)).count();
     (all, n)
@@ -185,4 +378,36 @@ fn words(s: &str) -> Vec<String> {
         v.push(cur);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_and_what_they_are_kinds_of() {
+        if !Path::new("/usr/share/mime/globs2").exists() {
+            return; // no shared MIME database here (macOS)
+        }
+        assert_eq!(by_name("main.rs").as_deref(), Some("text/rust"));
+        assert_eq!(by_name("Cargo.toml").as_deref(), Some("application/toml"));
+        assert_eq!(by_name("README.md").as_deref(), Some("text/markdown")); // not the Mega Drive ROM, which weighs less
+        assert_eq!(by_name("x.tar.gz").as_deref(), Some("application/x-compressed-tar"));
+        assert_eq!(by_name("PHOTO.JPG").as_deref(), Some("image/jpeg"));
+        assert!(ancestors("application/toml").contains(&"text/plain".to_string()));
+        assert!(ancestors("text/rust").contains(&"text/plain".to_string()));
+        let svg = ancestors("image/svg+xml");
+        assert_eq!(svg.first().map(String::as_str), Some("application/xml"));
+        assert!(svg.contains(&"text/plain".to_string()));
+        assert!(!ancestors("image/png").iter().any(|a| a == "application/octet-stream"));
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob(b"*.rs", b"main.rs"));
+        assert!(glob(b"README*", b"README.txt"));
+        assert!(glob(b"*.[ch]", b"x.h"));
+        assert!(!glob(b"*.rs", b"main.rsx"));
+        assert!(glob(b"?akefile", b"Makefile"));
+    }
 }
