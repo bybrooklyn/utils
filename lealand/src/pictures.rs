@@ -22,6 +22,7 @@ pub struct Pic {
     pub h: u32,
     pub full: (u32, u32),
     pub boxed: (u32, u32), // the most it was allowed to be, in pixels
+    pub vector: bool,      // an SVG, drawn for the space it's given rather than at a size of its own
 }
 
 impl Pic {
@@ -180,6 +181,10 @@ impl Store {
 /// Whether `p` was read big enough for a `boxed` sized space: as big as the space, or as big as
 /// the picture itself is.
 fn covers(p: &Pic, boxed: (u32, u32)) -> bool {
+    if p.vector {
+        // drawn to fit a space: good for one about that size, or smaller
+        return p.boxed.0 + 2 >= boxed.0 && p.boxed.1 + 2 >= boxed.1;
+    }
     let needed = |own: u32, room: u32| own.min(room);
     let (nw, nh) = (needed(p.full.0, boxed.0), needed(p.full.1, boxed.1));
     // the shape decides which side is the limit; within a pixel or two is close enough
@@ -197,6 +202,11 @@ pub fn load(path: &Path, boxed: (u32, u32)) -> Option<Pic> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if matches!(ext.as_str(), "gif" | "webp")
         && let Some(p) = animation(path, (bw, bh), dims_here)
+    {
+        return Some(p);
+    }
+    if ext == "svg"
+        && let Some(p) = vector(path, (bw, bh), dims_here)
     {
         return Some(p);
     }
@@ -221,7 +231,25 @@ pub fn load(path: &Path, boxed: (u32, u32)) -> Option<Pic> {
     };
     let (w, h) = png_size(&bytes)?;
     let full = own_size(dims_here, (w, h));
-    Some(Pic { frames: vec![(Arc::new(bytes), 0)], w, h, full, boxed: (bw, bh) })
+    Some(Pic { frames: vec![(Arc::new(bytes), 0)], w, h, full, boxed: (bw, bh), vector: false })
+}
+
+/// An SVG drawn by librsvg to fill `boxed` keeping its shape, so a badge's letters are as sharp
+/// as the cells it's shown in.
+fn vector(path: &Path, boxed: (u32, u32), own: Option<(u32, u32)>) -> Option<Pic> {
+    let (w, h) = own.unwrap_or(boxed);
+    let k = (boxed.0 as f64 / w.max(1) as f64).min(boxed.1 as f64 / h.max(1) as f64);
+    let (tw, th) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+    let out = Command::new("rsvg-convert")
+        .args(["-w", &tw.to_string(), "-h", &th.to_string(), "--keep-aspect-ratio", "-f", "png"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let (pw, ph) = png_size(&out.stdout)?;
+    Some(Pic { frames: vec![(Arc::new(out.stdout), 0)], w: pw, h: ph, full: own.unwrap_or((pw, ph)), boxed, vector: true })
 }
 
 /// The picture's own size: what its header says, turned round if ImageMagick turned it (a
@@ -273,7 +301,7 @@ fn animation(path: &Path, boxed: (u32, u32), header: Option<(u32, u32)>) -> Opti
         return None;
     }
     let (w, h) = png_size(&frames[0].0)?;
-    Some(Pic { frames, w, h, full: own_size(header, (w, h)), boxed })
+    Some(Pic { frames, w, h, full: own_size(header, (w, h)), boxed, vector: false })
 }
 
 /// macOS's own converter, for when ImageMagick isn't installed: to a PNG at most `max` pixels
@@ -489,7 +517,7 @@ mod tests {
 
     #[test]
     fn big_enough_reads() {
-        let pic = |w, h, full, boxed| Pic { frames: vec![], w, h, full, boxed };
+        let pic = |w, h, full, boxed| Pic { frames: vec![], w, h, full, boxed, vector: false };
         // read to fit 1000 × 800: fine for that, not for twice that
         let p = pic(1000, 500, (4000, 2000), (1000, 800));
         assert!(covers(&p, (1000, 800)));

@@ -1,8 +1,9 @@
 //! Markdown for the preview pane, laid out the way GitHub shows it: headings with a rule under
 //! the big ones, code in a tinted panel coloured by bat, lists, task lists, quotes, alerts and
-//! tables, all wrapped to the pane.
+//! tables, all wrapped to the pane. The HTML READMEs are full of (centred blocks, `<img>` and
+//! `<picture>`, links around badges) is read too, the rest of it dropped.
 
-use crate::{pal, preview};
+use crate::{code::RowInfo, pal, preview};
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -14,11 +15,12 @@ const CODE_BG: Color = Color::Rgb(0x1f, 0x26, 0x21);
 const INLINE_BG: Color = Color::Rgb(0x2a, 0x33, 0x2c);
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    render_with_images(text, width, &mut |_, _| None).lines
+    render_with_images(text, width, &mut |_, _, _| None).lines
 }
 
-/// Asked a picture's size in cells, given its link and the columns there are; None to skip it.
-pub type Sizer<'a> = dyn FnMut(&str, usize) -> Option<(u16, u16)> + 'a;
+/// Asked a picture's size in cells, given its link, the columns there are, and the width in
+/// pixels an `<img width=…>` asks for; None to leave it as its alt text.
+pub type Sizer<'a> = dyn FnMut(&str, usize, Option<u32>) -> Option<(u16, u16)> + 'a;
 
 /// A picture the page has room for: it goes at `line`, `col` cells in, `cols` by `rows` cells.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,14 +43,16 @@ pub struct Link {
     pub url: String,
 }
 
-/// A laid-out page: its lines, where its pictures go, its links, and the line each heading
-/// starts on by its GitHub anchor (`#installing-it`).
+/// A laid-out page: its lines, where its pictures go, its links, the line each heading starts
+/// on by its GitHub anchor (`#installing-it`), and for each line where its words start (after a
+/// quote's bar or a list's bullet) and whether it carries on the line before.
 #[derive(Default)]
 pub struct Page {
     pub lines: Vec<Line<'static>>,
     pub placed: Vec<Placed>,
     pub links: Vec<Link>,
     pub anchors: Vec<(String, usize)>,
+    pub info: Vec<RowInfo>,
 }
 
 /// Like `render`, but a paragraph that is only pictures gets room for them: `size` is asked
@@ -68,10 +72,11 @@ pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> Page {
     r.flush();
     while r.out.last().is_some_and(|l| l.width() == 0) {
         r.out.pop();
+        r.info.pop();
     }
     let n = r.out.len();
     r.links.retain(|l| l.line < n);
-    Page { lines: r.out, placed: r.placed, links: r.links, anchors: r.anchors }
+    Page { lines: r.out, placed: r.placed, links: r.links, anchors: r.anchors, info: r.info }
 }
 
 /// A heading's anchor the way GitHub makes it: lowercase, spaces to dashes, other punctuation
@@ -92,10 +97,15 @@ pub fn slug(text: &str) -> String {
 struct R<'a> {
     size: Option<&'a mut Sizer<'a>>,
     placed: Vec<Placed>,
-    para_images: Vec<String>, // the pictures in this paragraph
-    para_text: bool,          // and whether it has words besides them
+    para_images: Vec<(String, Option<usize>, Option<u32>)>, // the pictures in this paragraph: link, the link they're in, a width asked for
+    para_text: bool,                                       // and whether it has words besides them
     in_image: usize,
     out: Vec<Line<'static>>,
+    info: Vec<RowInfo>, // for each line in `out`
+    center: usize,      // inside this many align="center" blocks
+    html: Option<String>, // an HTML block, gathered until it ends
+    html_tags: Vec<String>, // HTML tags opened and not yet closed, with ! after one that centred
+    picture: Option<Option<String>>, // inside <picture>, and the dark-mode source it offers
     width: usize,
     inline: Vec<Span<'static>>,
     styles: Vec<Style>,
@@ -125,9 +135,15 @@ impl R<'_> {
         self.styles.iter().fold(Style::new().fg(pal::TEXT), |a, s| a.patch(*s))
     }
 
+    /// Adds a line, its words starting `start` columns in, a wrap of the one before when `soft`.
+    fn line(&mut self, l: Line<'static>, start: usize, soft: bool) {
+        self.info.push(RowInfo { src: self.out.len(), soft, start: start as u16 });
+        self.out.push(l);
+    }
+
     fn blank(&mut self) {
         if self.out.last().is_some_and(|l| l.width() > 0) {
-            self.out.push(Line::default());
+            self.line(Line::default(), 0, false);
         }
     }
 
@@ -159,6 +175,7 @@ impl R<'_> {
         let rest_prefix = self.prefix(false);
         let avail = self.width.saturating_sub(first_prefix.iter().map(|s| s.width()).sum::<usize>()).max(10);
         let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+        let mut soft = vec![false];
         let mut used = 0;
         let mut pieces: Vec<(usize, usize, usize, usize)> = Vec::new(); // line, from, to, link
         for (si, span) in spans.into_iter().enumerate() {
@@ -167,6 +184,7 @@ impl R<'_> {
                 let w = piece.width();
                 if piece == "\n" {
                     lines.push(Vec::new());
+                    soft.push(false);
                     used = 0;
                     continue;
                 }
@@ -175,6 +193,7 @@ impl R<'_> {
                         continue;
                     }
                     lines.push(Vec::new());
+                    soft.push(true);
                     used = 0;
                 }
                 if used == 0 && piece.trim().is_empty() {
@@ -194,14 +213,21 @@ impl R<'_> {
         }
         let start = self.out.len();
         let pw = |i: usize| if i == 0 { &first_prefix } else { &rest_prefix }.iter().map(|s| s.width()).sum::<usize>();
+        // a centred block: each line moved in by half of the room it leaves
+        let pads: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| if self.center > 0 { self.width.saturating_sub(pw(i) + l.iter().map(|s| s.width()).sum::<usize>()) / 2 } else { 0 })
+            .collect();
         for (li, from, to, id) in pieces {
-            let x = pw(li);
+            let x = pw(li) + pads[li];
             self.links.push(Link { id, line: start + li, x0: (x + from) as u16, x1: (x + to) as u16, url: self.urls[id].clone() });
         }
         for (i, l) in lines.into_iter().enumerate() {
-            let mut all = if i == 0 { first_prefix.clone() } else { rest_prefix.clone() };
+            let mut all = vec![Span::raw(" ".repeat(pads[i]))];
+            all.extend(if i == 0 { first_prefix.clone() } else { rest_prefix.clone() });
             all.extend(l);
-            self.out.push(Line::from(all));
+            self.line(Line::from(all), pw(i) + pads[i], soft[i]);
         }
     }
 
@@ -257,28 +283,22 @@ impl R<'_> {
             Event::Rule => {
                 self.flush();
                 self.blank();
-                self.out.push(Line::from(Span::styled("─".repeat(self.width), Style::new().fg(pal::FAINT))));
+                self.line(Line::from(Span::styled("─".repeat(self.width), Style::new().fg(pal::FAINT))), 0, false);
                 self.blank();
             }
             Event::TaskListMarker(done) => {
                 self.bullet = Some(if done { "✔".into() } else { "☐".into() });
             }
             Event::FootnoteReference(n) => self.push(Span::styled(format!("[{n}]"), Style::new().fg(pal::LINK))),
-            Event::Html(h) | Event::InlineHtml(h) => {
-                // keep the words of simple HTML, drop the tags
-                let mut text = String::new();
-                let mut in_tag = false;
-                for c in h.chars() {
-                    match c {
-                        '<' => in_tag = true,
-                        '>' => in_tag = false,
-                        c if !in_tag => text.push(c),
-                        _ => {}
-                    }
+            // a block of HTML is read once it's all in; a tag inside a paragraph straight away
+            Event::Html(h) if self.html.is_some() => {
+                if let Some(b) = &mut self.html {
+                    b.push_str(&h);
                 }
-                let text = text.trim();
-                if !text.is_empty() {
-                    self.text(text);
+            }
+            Event::Html(h) | Event::InlineHtml(h) => {
+                for t in tokens(&h) {
+                    self.html_token(t, false);
                 }
             }
             _ => {}
@@ -318,8 +338,9 @@ impl R<'_> {
                 self.quotes.push(color);
                 if let Some(t) = title {
                     let mut p = self.prefix(false);
+                    let start = p.iter().map(|s| s.width()).sum();
                     p.push(Span::styled(t, Style::new().fg(color).add_modifier(Modifier::BOLD)));
-                    self.out.push(Line::from(p));
+                    self.line(Line::from(p), start, false);
                 } else {
                     self.styles.push(Style::new().fg(pal::DIM));
                 }
@@ -361,7 +382,8 @@ impl R<'_> {
                 self.styles.push(Style::new().fg(pal::LINK).add_modifier(Modifier::UNDERLINED));
             }
             Tag::Image { dest_url, .. } => {
-                self.para_images.push(dest_url.into_string());
+                let link = self.link.then(|| self.urls.len() - 1);
+                self.para_images.push((dest_url.into_string(), link, None));
                 self.in_image += 1;
                 self.push(Span::styled("\u{f03e} ", Style::new().fg(pal::LILAC)));
                 self.styles.push(Style::new().fg(pal::LILAC).add_modifier(Modifier::ITALIC));
@@ -382,6 +404,10 @@ impl R<'_> {
                 }
             }
             Tag::MetadataBlock(_) => self.in_meta = true,
+            Tag::HtmlBlock => {
+                self.flush();
+                self.html = Some(String::new());
+            }
             _ => {}
         }
     }
@@ -407,7 +433,7 @@ impl R<'_> {
                 self.heading = None;
                 if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
                     let ch = if level == HeadingLevel::H1 { "━" } else { "─" };
-                    self.out.push(Line::from(Span::styled(ch.repeat(self.width), Style::new().fg(pal::FAINT))));
+                    self.line(Line::from(Span::styled(ch.repeat(self.width), Style::new().fg(pal::FAINT))), 0, false);
                 }
                 self.blank();
             }
@@ -451,12 +477,153 @@ impl R<'_> {
                 self.blank();
             }
             TagEnd::MetadataBlock(_) => self.in_meta = false,
+            TagEnd::HtmlBlock => {
+                let h = self.html.take().unwrap_or_default();
+                self.para_images.clear();
+                self.para_text = false;
+                for t in tokens(&h) {
+                    self.html_token(t, true);
+                }
+                self.end_html_paragraph();
+                self.blank();
+            }
             _ => {}
         }
     }
 
-    /// A paragraph of nothing but pictures, each of which has a size: room for each one, one
-    /// under the other, instead of their alt text. False leaves the paragraph to be written out.
+    /// The pictures or words gathered so far in an HTML block, laid out.
+    fn end_html_paragraph(&mut self) {
+        if !self.picture_block() {
+            self.flush();
+        }
+        self.para_images.clear();
+        self.para_text = false;
+    }
+
+    /// One tag or run of words of HTML. `block` is true in a block of it, where <p>, <div> and
+    /// headings start new paragraphs.
+    fn html_token(&mut self, t: Tok, block: bool) {
+        match t {
+            Tok::Text(text) => {
+                // HTML's whitespace, newlines and all, is a single space
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let space = |yes: bool| if yes && !words.is_empty() { " " } else { "" };
+                let t = format!("{}{words}{}", space(text.starts_with(char::is_whitespace)), space(text.ends_with(char::is_whitespace)));
+                let t = if words.is_empty() { " ".to_string() } else { t };
+                if t != " " || !self.inline.is_empty() {
+                    self.text(&t);
+                }
+            }
+            Tok::Open(name, attrs) => {
+                let attr = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+                let centred = attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center"));
+                match name.as_str() {
+                    "img" => self.html_image(attr("src"), attr("alt"), attr("width")),
+                    "picture" => self.picture = Some(None),
+                    "source" if self.picture.is_some() => {
+                        // a dark terminal wants the picture made for dark mode
+                        if attr("media").is_some_and(|m| m.contains("dark"))
+                            && let Some(url) = attr("srcset").and_then(|s| s.split(',').next().and_then(|u| u.split_whitespace().next()).map(String::from))
+                        {
+                            self.picture = Some(Some(url));
+                        }
+                    }
+                    "a" => {
+                        if let Some(href) = attr("href") {
+                            self.link = true;
+                            self.urls.push(href);
+                            self.styles.push(Style::new().fg(pal::LINK).add_modifier(Modifier::UNDERLINED));
+                            self.html_tags.push(name);
+                        }
+                    }
+                    "br" => self.push(Span::raw("\n")),
+                    "hr" => self.event(Event::Rule),
+                    "b" | "strong" | "i" | "em" | "code" | "kbd" | "samp" | "tt" | "s" | "del" | "strike" | "mark" => {
+                        self.styles.push(match name.as_str() {
+                            "b" | "strong" => Style::new().add_modifier(Modifier::BOLD),
+                            "i" | "em" => Style::new().add_modifier(Modifier::ITALIC),
+                            "s" | "del" | "strike" => Style::new().add_modifier(Modifier::CROSSED_OUT).fg(pal::DIM),
+                            "mark" => Style::new().fg(pal::TEXT).bg(pal::SEL),
+                            _ => Style::new().fg(pal::AMBER).bg(INLINE_BG),
+                        });
+                        self.html_tags.push(name);
+                    }
+                    "p" | "div" | "center" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "summary" | "details" | "table" | "tr" | "li" if block => {
+                        self.end_html_paragraph();
+                        self.blank();
+                        let centred = centred || name == "center";
+                        if centred {
+                            self.center += 1;
+                        }
+                        if name.starts_with('h') && name.len() == 2 {
+                            self.styles.push(Style::new().fg(pal::TEXT).add_modifier(Modifier::BOLD));
+                        }
+                        if name == "summary" {
+                            self.push(Span::styled("▾ ", Style::new().fg(pal::DIR)));
+                            self.styles.push(Style::new().add_modifier(Modifier::BOLD));
+                        }
+                        self.html_tags.push(if centred { format!("{name}!") } else { name });
+                    }
+                    _ => {}
+                }
+            }
+            Tok::Close(name) => {
+                if name == "picture" {
+                    self.picture = None;
+                    return;
+                }
+                // only a tag that's open closes, and everything opened inside it with it
+                let Some(i) = self.html_tags.iter().rposition(|t| t.trim_end_matches('!') == name) else { return };
+                let block_tag = matches!(name.as_str(), "p" | "div" | "center" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "summary" | "details" | "table" | "tr" | "li");
+                if block_tag {
+                    self.end_html_paragraph();
+                    self.blank();
+                }
+                for t in self.html_tags.split_off(i).into_iter().rev() {
+                    let bare = t.trim_end_matches('!');
+                    if t.ends_with('!') {
+                        self.center = self.center.saturating_sub(1);
+                    }
+                    match bare {
+                        "a" => {
+                            self.styles.pop();
+                            self.link = false;
+                        }
+                        "b" | "strong" | "i" | "em" | "code" | "kbd" | "samp" | "tt" | "s" | "del" | "strike" | "mark" | "summary" => {
+                            self.styles.pop();
+                        }
+                        h if h.starts_with('h') && h.len() == 2 => {
+                            self.styles.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// An <img>: a picture in this paragraph like one in markdown, its alt text showing until
+    /// (or unless) it has room. Inside a <picture>, the dark-mode source is used when there is one.
+    fn html_image(&mut self, src: Option<String>, alt: Option<String>, width: Option<String>) {
+        let src = self.picture.clone().flatten().or(src);
+        let Some(src) = src.filter(|s| !s.is_empty()) else { return };
+        let width = width.and_then(|w| w.trim().trim_end_matches("px").parse::<f64>().ok()).map(|w| w as u32);
+        let link = self.link.then(|| self.urls.len() - 1);
+        self.para_images.push((src, link, width));
+        self.in_image += 1;
+        self.push(Span::styled("\u{f03e} ", Style::new().fg(pal::LILAC)));
+        let alt = alt.unwrap_or_default();
+        if !alt.is_empty() {
+            let st = self.style().patch(Style::new().fg(pal::LILAC).add_modifier(Modifier::ITALIC));
+            self.push(Span::styled(alt, st));
+        }
+        self.in_image -= 1;
+    }
+
+    /// A paragraph of nothing but pictures: room for them instead of their alt text, side by side
+    /// while they fit (a row of badges) and on the next row when they don't. A picture with no
+    /// size (one on the web not fetched yet) is left out; with none at all, false leaves the
+    /// paragraph to be written out. A picture in a link can be clicked.
     fn picture_block(&mut self) -> bool {
         if self.para_text || self.para_images.is_empty() || self.table.is_some() {
             return false;
@@ -465,18 +632,48 @@ impl R<'_> {
         let indent: usize = prefix.iter().map(|s| s.width()).sum();
         let avail = self.width.saturating_sub(indent).max(10);
         let Some(size) = self.size.as_mut() else { return false };
-        let urls = std::mem::take(&mut self.para_images);
-        let Some(sizes) = urls.iter().map(|u| size(u, avail)).collect::<Option<Vec<_>>>() else { return false };
+        let imgs = std::mem::take(&mut self.para_images);
+        let sized: Vec<_> = imgs.into_iter().filter_map(|(url, link, w)| size(&url, avail, w).map(|(c, r)| (url, link, c.min(avail as u16), r))).collect();
+        if sized.is_empty() {
+            return false;
+        }
         self.inline.clear();
         self.inline_links.clear();
         self.bullet = None;
-        for (url, (cols, rows)) in urls.into_iter().zip(sizes) {
-            self.placed.push(Placed { line: self.out.len(), col: indent as u16, url, cols, rows });
-            for _ in 0..rows {
+        // rows of pictures, a space between each
+        // each picture: its link, the link it's in, and its columns and rows
+        type Sized = (String, Option<usize>, u16, u16);
+        let mut rows: Vec<Vec<Sized>> = vec![Vec::new()];
+        let mut used = 0usize;
+        for p in sized {
+            let need = if used == 0 { p.2 as usize } else { used + 1 + p.2 as usize };
+            if need > avail && used > 0 {
+                rows.push(Vec::new());
+                used = 0;
+            }
+            used = if used == 0 { p.2 as usize } else { used + 1 + p.2 as usize };
+            rows.last_mut().unwrap().push(p);
+        }
+        for row in rows {
+            let wide: usize = row.iter().map(|p| p.2 as usize).sum::<usize>() + row.len().saturating_sub(1);
+            let tall = row.iter().map(|p| p.3).max().unwrap_or(1);
+            let pad = if self.center > 0 { avail.saturating_sub(wide) / 2 } else { 0 };
+            let top = self.out.len();
+            let mut x = indent + pad;
+            for (url, link, cols, rows) in row {
+                if let Some(id) = link {
+                    for k in 0..rows as usize {
+                        self.links.push(Link { id, line: top + k, x0: x as u16, x1: (x + cols as usize) as u16, url: self.urls[id].clone() });
+                    }
+                }
+                self.placed.push(Placed { line: top, col: x as u16, url, cols, rows });
+                x += cols as usize + 1;
+            }
+            for _ in 0..tall {
                 // a space, so the trailing-blank trim at the end doesn't eat the picture's room
                 let mut l = prefix.clone();
                 l.push(Span::raw(" "));
-                self.out.push(Line::from(l));
+                self.line(Line::from(l), indent, false);
             }
         }
         true
@@ -489,7 +686,8 @@ impl R<'_> {
             let mut p = prefix.clone();
             let used: usize = p.iter().map(|s| s.width()).sum::<usize>() + lang.width() + 1;
             p.push(Span::styled(format!(" {lang}{}", " ".repeat(self.width.saturating_sub(used))), Style::new().fg(pal::FAINT).bg(CODE_BG)));
-            self.out.push(Line::from(p));
+            let start = prefix.iter().map(|s| s.width()).sum::<usize>() + 1;
+            self.line(Line::from(p), start, false);
         }
         let lines = preview::highlight(code, lang).unwrap_or_else(|| code.lines().map(|l| Line::from(l.to_string())).collect());
         for l in lines {
@@ -503,7 +701,8 @@ impl R<'_> {
             if w < inner + p.len() {
                 p.push(Span::styled(" ".repeat(self.width.saturating_sub(w)), Style::new().bg(CODE_BG)));
             }
-            self.out.push(Line::from(p));
+            let start = prefix.iter().map(|s| s.width()).sum::<usize>() + 1;
+            self.line(Line::from(p), start, false);
         }
     }
 
@@ -532,13 +731,148 @@ impl R<'_> {
                 let style = if ri == 0 { style.add_modifier(Modifier::BOLD) } else { style };
                 spans.push(Span::styled(fit(&text, *w), style));
             }
-            self.out.push(Line::from(spans));
+            self.line(Line::from(spans), 1, false);
             if ri == 0 {
                 let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-                self.out.push(Line::from(Span::styled(format!("─{}─", rule.join("─┼─")), Style::new().fg(pal::FAINT))));
+                self.line(Line::from(Span::styled(format!("─{}─", rule.join("─┼─")), Style::new().fg(pal::FAINT))), 0, false);
             }
         }
     }
+}
+
+/// A piece of HTML: a tag opening (its name and attributes), a tag closing, or words.
+#[derive(Debug, PartialEq)]
+enum Tok {
+    Open(String, Vec<(String, String)>),
+    Close(String),
+    Text(String),
+}
+
+/// HTML as tags and words, enough for what READMEs hold: names lowercased, attributes with or
+/// without quotes, comments dropped, the common entities decoded.
+fn tokens(html: &str) -> Vec<Tok> {
+    let mut v = Vec::new();
+    let mut rest = html;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("<!--") {
+            rest = after.find("-->").map_or("", |i| &after[i + 3..]);
+            continue;
+        }
+        let tag_start = rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
+        if !tag_start {
+            let end = rest[1..].find('<').map_or(rest.len(), |i| i + 1);
+            v.push(Tok::Text(entities(&rest[..end])));
+            rest = &rest[end..];
+            continue;
+        }
+        // the tag runs to the first > outside quotes
+        let (mut end, mut quote) = (None, None);
+        for (i, c) in rest.char_indices().skip(1) {
+            match (c, quote) {
+                ('"' | '\'', None) => quote = Some(c),
+                (c, Some(q)) if c == q => quote = None,
+                ('>', None) => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let inner = rest[1..end].trim().trim_end_matches('/').trim();
+        rest = &rest[end + 1..];
+        if inner.starts_with('!') {
+            continue; // <!DOCTYPE …>
+        }
+        if let Some(name) = inner.strip_prefix('/') {
+            v.push(Tok::Close(name.trim().to_lowercase()));
+            continue;
+        }
+        let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+        v.push(Tok::Open(inner[..name_end].to_lowercase(), attributes(&inner[name_end..])));
+    }
+    v
+}
+
+/// A tag's attributes: name="value", name='value', name=value or just name.
+fn attributes(s: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut chars = s.trim().chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let name: String = std::iter::from_fn(|| chars.next_if(|c| !c.is_whitespace() && *c != '=')).collect();
+        if name.is_empty() {
+            break;
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut value = String::new();
+        if chars.next_if_eq(&'=').is_some() {
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+            match chars.peek().copied() {
+                Some(q @ ('"' | '\'')) => {
+                    chars.next();
+                    value = std::iter::from_fn(|| chars.next_if(|c| *c != q)).collect();
+                    chars.next();
+                }
+                _ => value = std::iter::from_fn(|| chars.next_if(|c| !c.is_whitespace())).collect(),
+            }
+        }
+        v.push((name.to_lowercase(), entities(&value)));
+    }
+    v
+}
+
+/// &amp; and friends, and numbered ones.
+fn entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..semi];
+        let c = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" => Some(' '),
+            "mdash" => Some('—'),
+            "ndash" => Some('–'),
+            "copy" => Some('©'),
+            n => n
+                .strip_prefix("#x")
+                .or_else(|| n.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| n.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
 }
 
 fn split_keep_spaces(s: &str) -> Vec<&str> {
@@ -581,7 +915,7 @@ mod tests {
     #[test]
     fn pictures_get_room() {
         let md = "Before.\n\n![a](a.png)\n\nText with ![b](b.png) in it.\n\n![web](https://x/y.png)\n";
-        let size = &mut |url: &str, _: usize| (!url.contains("://")).then_some((5, 3));
+        let size = &mut |url: &str, _: usize, _: Option<u32>| (!url.contains("://")).then_some((5, 3));
         let page = super::render_with_images(md, 40, size);
         let (lines, placed) = (page.lines, page.placed);
         // only the paragraph that is just a local picture gets room; the others keep their alt text
@@ -600,7 +934,7 @@ mod tests {
     #[test]
     fn links_are_where_they_are_drawn() {
         let md = "# Big Title!\n\nsee [the other page](other.md) and then [a long link that wraps](#big-title) ok\n\n## Usage\n\n## Usage\n";
-        let page = super::render_with_images(md, 40, &mut |_, _| None);
+        let page = super::render_with_images(md, 40, &mut |_, _, _| None);
         let text = |l: &ratatui::text::Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
         for l in &page.links {
             let line = text(&page.lines[l.line]);
@@ -617,6 +951,45 @@ mod tests {
         assert_eq!(anchors, ["big-title", "usage", "usage-1"]);
         assert!(text(&page.lines[page.anchors[1].1]).contains("Usage"));
         assert_eq!(super::slug("Install & run `ll`"), "install--run-ll");
+    }
+
+    #[test]
+    fn badges_in_html_sit_side_by_side_and_click() {
+        let md = "<p align=\"center\">\n  <a href=\"https://a.example\"><img src=\"https://img/a.svg\" alt=\"A\"></a>\n  <a href=\"https://b.example\"><img src=\"https://img/b.svg\" alt=\"B\"></a>\n</p>\n\nAfter.\n";
+        let page = super::render_with_images(md, 40, &mut |_, _, _| Some((9, 1)));
+        // one row of two, a space between, centred in 40: (40 - 19) / 2 = 10
+        assert_eq!(page.placed.iter().map(|p| (p.line, p.col, p.url.as_str())).collect::<Vec<_>>(), [(0, 10, "https://img/a.svg"), (0, 20, "https://img/b.svg")]);
+        let links: Vec<_> = page.links.iter().map(|l| (l.line, l.x0, l.x1, l.url.as_str())).collect();
+        assert_eq!(links, [(0, 10, 19, "https://a.example"), (0, 20, 29, "https://b.example")]);
+        let text = |l: &ratatui::text::Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(page.lines.iter().any(|l| text(l).contains("After.")));
+        assert!(!page.lines.iter().any(|l| text(l).contains("<a") || text(l).contains("<img")));
+        assert_eq!(page.info.len(), page.lines.len());
+    }
+
+    #[test]
+    fn html_pictures_pick_the_dark_one_and_their_width() {
+        let md = "<p align=\"center\">\n  <picture>\n    <source media=\"(prefers-color-scheme: dark)\" srcset=\"logo/dark.svg\">\n    <img alt=\"lealand\" src=\"logo/light.svg\" width=\"420\">\n  </picture>\n</p>\n";
+        let mut asked = Vec::new();
+        let page = super::render_with_images(md, 60, &mut |u, _, w| {
+            asked.push((u.to_string(), w));
+            Some((42, 6))
+        });
+        assert_eq!(asked, [("logo/dark.svg".to_string(), Some(420))]);
+        assert_eq!(page.placed[0].col, 9); // (60 - 42) / 2
+        // with no room for it, the alt text shows instead of the tags
+        let lines = super::render(md, 60);
+        let text: String = lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
+        assert!(text.contains("lealand") && !text.contains("<"));
+    }
+
+    #[test]
+    fn html_text_and_entities() {
+        let lines = super::render("<div align=\"center\"><b>bold</b> &amp; <kbd>ctrl</kbd><br>next</div>\n", 30);
+        let text: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(text.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>(), ["bold & ctrl", "next"]);
+        assert!(text[0].starts_with("         ")); // centred
+        assert_eq!(super::entities("&lt;a&gt; &#169; &#x41; &bogus; &"), "<a> © A &bogus; &");
     }
 
     #[test]

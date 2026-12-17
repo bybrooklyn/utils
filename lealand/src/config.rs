@@ -54,6 +54,11 @@ max_height = 90
 # dotfiles: "dim" (after everything else, greyed), "show" (mixed in) or "hide"
 hidden = "dim"
 
+[view]
+# pictures on the web in markdown (badges, screenshots in a README) are fetched with curl and
+# kept in ~/.cache/lealand/web for a day; false leaves them as their alt text
+web_pictures = true
+
 [chords]
 # how long you have between the keys of a chord, in milliseconds
 gap_ms = 1000
@@ -113,6 +118,7 @@ pub struct Config {
     pub gap: Duration,
     pub skip: Vec<String>,
     pub openers: HashMap<String, PathBuf>,
+    pub web_pictures: bool,
 }
 
 fn doc() -> DocumentMut {
@@ -171,6 +177,7 @@ pub fn load() -> (Config, Option<String>) {
         gap: Duration::from_millis(d.get("chords").and_then(|t| t.get("gap_ms")).and_then(|v| v.as_integer()).unwrap_or(1000).clamp(150, 5000) as u64),
         skip,
         openers,
+        web_pictures: d.get("view").and_then(|t| t.get("web_pictures")).and_then(|v| v.as_bool()).unwrap_or(true),
     };
     (config, err)
 }

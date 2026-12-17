@@ -13,6 +13,7 @@ mod platform;
 mod preview;
 mod scan;
 mod sysinfo;
+mod web;
 
 use crokey::{KeyCombination, key};
 use ratatui::{
@@ -184,6 +185,10 @@ struct App {
     preview_want: Option<(PathBuf, Instant, bool)>, // the file under the cursor, since when, and whether it's been asked for
     pictures: pictures::Store, // every picture shown, read in the background
     pic_sizes: HashMap<PathBuf, Option<(u32, u32)>>, // pictures' sizes in pixels, for laying out markdown
+    pic_paths: HashMap<String, PathBuf>, // the file each of the markdown's picture links stands for, here or fetched
+    web: web::Web, // pictures on the web, fetched for markdown
+    relayout_at: Option<Instant>, // when a picture from the web came in, to lay the page out again
+    view_keep: Option<(String, usize)>, // the heading above where you were, and how far under it
     pic_view: PicView,         // the viewer's zoom, pan and frame
     image_area: Rect,          // where the fullscreen preview pane draws a picture
     shown_image: Option<Shown>, // the picture placed for the viewer or the preview pane
@@ -473,6 +478,10 @@ impl App {
             preview_want: None,
             pictures: pictures::Store::new(),
             pic_sizes: HashMap::new(),
+            pic_paths: HashMap::new(),
+            web: web::Web::new(),
+            relayout_at: None,
+            view_keep: None,
             pic_view: PicView::default(),
             image_area: Rect::default(),
             shown_image: None,
@@ -571,6 +580,8 @@ impl App {
             || self.sys_rx.is_some()
             || self.code_rx.is_some()
             || self.pictures.busy()
+            || self.web.busy()
+            || self.relayout_at.is_some()
             || self.animating()
             || !self.walking.is_empty()
             || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
@@ -790,10 +801,22 @@ impl App {
         let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
         let (cw, ch) = cell_px();
         let draw = preview::can_draw_images();
-        let sizes = &mut self.pic_sizes;
-        let mut size = |url: &str, avail: usize| {
-            let p = picture_path(url, &base).filter(|_| draw)?;
+        let from_web = self.cfg.web_pictures;
+        let (sizes, web, found) = (&mut self.pic_sizes, &mut self.web, &mut self.pic_paths);
+        found.clear();
+        let mut size = |url: &str, avail: usize, wide: Option<u32>| {
+            if !draw {
+                return None;
+            }
+            // a picture on the web shows once its copy is here; until then, its alt text
+            let p = if web::is_web(url) { web.get(url).filter(|_| from_web)? } else { picture_path(url, &base)? };
             let (w, h) = (*sizes.entry(p.clone()).or_insert_with(|| pictures::size(&p)))?;
+            found.insert(url.to_string(), p);
+            // <img width=…> asks for a width in CSS pixels, taken here as screen pixels
+            let (w, h) = match wide {
+                Some(ww) if ww > 0 => (ww, (h as u64 * ww as u64 / w.max(1) as u64).max(1) as u32),
+                _ => (w, h),
+            };
             Some(fit_cells(w, h, avail, cw, ch, PICTURE_ROWS))
         };
         markdown::render_with_images(&text, width as usize, &mut size)
@@ -823,6 +846,7 @@ impl App {
         self.pump_previews();
         self.pictures.pump();
         self.animate();
+        self.pump_web();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
                 Ok((dir, map)) if dir == self.dir => {
@@ -1520,6 +1544,9 @@ impl App {
         self.dragging = false;
         self.doc_pics.clear();
         self.pic_sizes.clear();
+        self.pic_paths.clear();
+        self.relayout_at = None;
+        self.view_keep = None;
         self.pic_view = PicView::default();
         if std::mem::take(&mut self.view_from_inline) {
             self.toggle_full = true;
@@ -1573,6 +1600,29 @@ impl App {
         let Some(pic) = self.pictures.get(path) else { return };
         let scale = self.pic_view.zoom.unwrap_or(1.0);
         self.pic_view.center = pictures::clamp_center(self.view_area, cell_px(), pic.full, scale, self.pic_view.center);
+    }
+
+    /// Pictures fetched from the web: once a few have come in (or a moment has passed), the page
+    /// is laid out again with room for them, keeping your place.
+    fn pump_web(&mut self) {
+        let got = self.web.pump();
+        if !got.is_empty() {
+            for url in got {
+                // a copy fetched again replaces the old one
+                if let Some(p) = self.pic_paths.get(&url).cloned() {
+                    self.pictures.forget(&p);
+                    self.pic_sizes.remove(&p);
+                }
+            }
+            self.relayout_at.get_or_insert_with(Instant::now);
+        }
+        if self.relayout_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
+            self.relayout_at = None;
+            let Mode::View { scroll, .. } = &self.mode else { return };
+            let scroll = *scroll;
+            self.view_keep = self.view_anchors.iter().rev().find(|(_, l)| *l <= scroll).map(|(a, l)| (a.clone(), scroll - l));
+            self.view_lines = None;
+        }
     }
 
     /// Moves an animation on to its next frame when it's time.
@@ -2123,7 +2173,6 @@ impl App {
             }
             if self.view_lines.as_ref().is_none_or(|(p, lw, _)| *p != path || *lw != w) {
                 let page = if md {
-                    self.view_info.clear();
                     self.markdown_with_pictures(&path, w)
                 } else {
                     let src = self.code_src.as_ref().map_or(&[][..], |c| &c.1[..]);
@@ -2131,11 +2180,19 @@ impl App {
                     self.view_info = info;
                     markdown::Page { lines, ..Default::default() }
                 };
-                let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-                self.doc_pics = page.placed.into_iter().filter_map(|pl| picture_path(&pl.url, &base).map(|p| (pl, p))).collect();
+                self.doc_pics = page.placed.into_iter().filter_map(|pl| self.pic_paths.get(&pl.url).cloned().map(|p| (pl, p))).collect();
                 self.view_links = page.links;
                 self.view_anchors = page.anchors;
+                if md {
+                    self.view_info = page.info;
+                }
                 self.view_lines = Some((path.clone(), w, page.lines));
+                // laid out again after a picture came in: back to the same place under the same heading
+                if let Some((a, off)) = self.view_keep.take()
+                    && let Some((_, l)) = self.view_anchors.iter().find(|(x, _)| *x == a)
+                {
+                    scroll = l + off;
+                }
                 if let Some(a) = self.view_goto.take() {
                     match self.view_anchors.iter().find(|(x, _)| *x == a) {
                         Some((_, l)) => scroll = *l,
