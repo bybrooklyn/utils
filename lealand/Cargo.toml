@@ -20,11 +20,13 @@ toml_edit = "0.25.21"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [profile.release]
-opt-level = "z"  # small over fast: it is quick enough either way
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
+# fast over small: 3.4 MB instead of 2.5, and against "z" the / search is a third quicker per key,
+# code lays out twice as fast and pictures go to the terminal (base64) five times as fast
+opt-level = 3
+lto = "fat"        # the whole program and its crates optimised as one
+codegen-units = 1  # one unit, so nothing is missed between them
+panic = "abort"    # no unwinding tables; a crash prints and exits either way
+strip = true       # no symbols in the installed binary
 
 # crossterm with the mouse side buttons (back/forward) decoded; upstream drops them until
 # crossterm-rs/crossterm#1117 is released, then this and vendor/ can go
