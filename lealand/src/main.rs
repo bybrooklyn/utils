@@ -827,7 +827,11 @@ impl App {
                 return None;
             }
             // a picture on the web shows once its copy is here; until then, its alt text
-            let p = if web::is_web(url) { web.get(url).filter(|_| from_web)? } else { picture_path(url, &base)? };
+            let p = match web::is_web(url) {
+                true if !from_web => return None, // web_pictures = false: nothing is fetched
+                true => web.get(url)?,
+                false => picture_path(url, &base)?,
+            };
             let (w, h) = (*sizes.entry(p.clone()).or_insert_with(|| pictures::size(&p)))?;
             found.insert(url.to_string(), p);
             // <img width=…> asks for a width in CSS pixels, taken here as screen pixels
@@ -2237,10 +2241,14 @@ impl App {
             return self.flash("no apps found");
         }
         // the apps you've used for this kind of file, best first
-        let mut used: Vec<(usize, f64, usize)> = apps.iter().enumerate().filter_map(|(i, a)| standing.get(&a.path).map(|s| (i, s.score, s.uses))).collect();
+        let current = self.cfg.openers.get(&mime).cloned();
+        let mut used: Vec<(usize, f64, usize)> = apps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| standing.get(&a.path).filter(|s| s.uses > 0 || current.as_ref() == Some(&a.path)).map(|s| (i, s.score, s.uses)))
+            .collect();
         used.sort_by(|a, b| b.1.total_cmp(&a.1));
         let used: Vec<(usize, usize)> = used.into_iter().map(|(i, _, n)| (i, n)).collect();
-        let current = self.cfg.openers.get(&mime).cloned();
         let sel = first_choice(&pick_rows(&apps, handles, &used, "", handles == 0));
         self.mode = Mode::Pick { file, mime, apps, handles, used, filter: String::new(), sel, current, more: handles == 0 };
     }

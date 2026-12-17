@@ -65,6 +65,22 @@ pub fn render_with_images(text: &str, width: usize, size: &mut Sizer) -> Page {
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_FOOTNOTES;
+    // the code blocks coloured first, all at once, rather than one after another below
+    let mut blocks = Vec::new();
+    let mut cur: Option<(String, String)> = None;
+    for ev in Parser::new_ext(text, opts) {
+        match ev {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(l))) => cur = Some((l.split([',', ' ']).next().unwrap_or("").to_string(), String::new())),
+            Event::Text(t) => {
+                if let Some((_, c)) = &mut cur {
+                    c.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => blocks.extend(cur.take()),
+            _ => {}
+        }
+    }
+    preview::highlight_all(blocks);
     let mut r = R { width: width.max(20), size: Some(size), ..R::default() };
     for ev in Parser::new_ext(text, opts) {
         r.event(ev);
@@ -990,6 +1006,18 @@ mod tests {
         assert_eq!(text.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>(), ["bold & ctrl", "next"]);
         assert!(text[0].starts_with("         ")); // centred
         assert_eq!(super::entities("&lt;a&gt; &#169; &#x41; &bogus; &"), "<a> © A &bogus; &");
+    }
+
+    /// cargo test --release -- --ignored --nocapture code_blocks_speed
+    #[test]
+    #[ignore]
+    fn code_blocks_speed() {
+        let md: String = (0..15).map(|i| format!("Step {i}:\n\n```sh\necho step {i}\nls -la | grep x{i}\n```\n\n")).collect();
+        for _ in 0..2 {
+            let t = std::time::Instant::now();
+            let n = super::render(&md, 80).len();
+            println!("{n} lines in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     #[test]

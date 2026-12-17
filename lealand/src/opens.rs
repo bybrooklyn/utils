@@ -49,17 +49,20 @@ fn append(line: &str) {
     }
 }
 
-/// How one app stands for a file: its score, and how many of its uses count.
+/// How one app stands for a file: its score (which orders the picker), how many of its opens
+/// count, how much those opens say (a same-type open is 1, an open of a related type less), and
+/// the endings it was used for, most used first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Standing {
     pub score: f64,
     pub uses: usize,
-    pub endings: Vec<String>, // the endings it was used for, most used first
+    pub evidence: f64,
+    pub endings: Vec<String>,
 }
 
 /// Each app's standing for a file of type `mime` (whose kinds, nearest first, are `kinds`) and
-/// ending `ext`. `explicit` is lealand.toml's [openers]: an app picked for a type with Enter
-/// counts as two uses for it.
+/// ending `ext`. `explicit` is lealand.toml's [openers]: an app picked with Enter for a related
+/// type moves up the picker, but only opens count as evidence for opening without asking.
 pub fn standings(mime: &str, kinds: &[String], ext: &str, explicit: &HashMap<String, PathBuf>) -> HashMap<PathBuf, Standing> {
     standings_from(&fs::read_to_string(file()).unwrap_or_default(), now(), mime, kinds, ext, explicit)
 }
@@ -113,14 +116,18 @@ pub fn standings_from(log: &str, now: u64, mime: &str, kinds: &[String], ext: &s
         let s = out.entry(app.clone()).or_default();
         s.score += w * r;
         s.uses += 1;
+        // two opens of the same type, about four of a closely related one, six of plain text
+        s.evidence += match r {
+            r if r >= 3.0 => 1.0,
+            r if r >= 1.0 => 0.5,
+            _ => 1.0 / 3.0,
+        };
         *ends.entry(app).or_default().entry(e.to_string()).or_default() += 1;
     }
     for (m, app) in explicit {
         let r = related(m, "");
         if r > 0.0 && !forgot.contains_key(app) {
-            let s = out.entry(app.clone()).or_default();
-            s.score += 4.0 * r;
-            s.uses += 2;
+            out.entry(app.clone()).or_default().score += 4.0 * r;
         }
     }
     for (app, e) in ends {
@@ -133,14 +140,14 @@ pub fn standings_from(log: &str, now: u64, mime: &str, kinds: &[String], ext: &s
     out
 }
 
-/// The app to open a file with without asking: the one with the best score, when it's been used
-/// at least twice for this kind of file and nothing else comes close.
+/// The app to open a file with without asking: the one with the best score, when its opens say
+/// enough (two of this type, or more of related ones) and nothing else comes close.
 pub fn best(standings: &HashMap<PathBuf, Standing>) -> Option<(PathBuf, Standing)> {
     let mut v: Vec<(&PathBuf, &Standing)> = standings.iter().collect();
     v.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
     let (app, top) = v.first()?;
     let clear = v.get(1).is_none_or(|(_, second)| top.score >= second.score * 1.5);
-    (top.uses >= 2 && top.score >= 1.0 && clear).then(|| ((*app).clone(), (*top).clone()))
+    (top.evidence >= 1.99 && clear).then(|| ((*app).clone(), (*top).clone()))
 }
 
 #[cfg(test)]
@@ -179,15 +186,37 @@ mod tests {
         if !Path::new("/usr/share/mime/subclasses").exists() {
             return;
         }
-        // kate for rust, twice: a .toml file (plain text too) goes to kate; a picture doesn't
-        let log = format!("{t} use text/rust rs /apps/kate.desktop\n{t} use text/rust rs /apps/kate.desktop\n", t = NOW - 60);
-        let toml = standings_from(&log, NOW, "application/toml", &kinds("application/toml"), "toml", &HashMap::new());
+        // kate for rust, twice: that's not enough for a .toml file (plain text too) on its own
+        let twice = format!("{t} use text/rust rs /apps/kate.desktop\n{t} use text/rust rs /apps/kate.desktop\n", t = NOW - 60);
+        let toml = standings_from(&twice, NOW, "application/toml", &kinds("application/toml"), "toml", &HashMap::new());
         assert_eq!(toml[Path::new("/apps/kate.desktop")].uses, 2);
         assert!(toml[Path::new("/apps/kate.desktop")].score < 12.0 * 2.0); // less than for rust itself
+        assert!(best(&toml).is_none());
+        // six times is
+        let log = twice.repeat(3);
+        let toml = standings_from(&log, NOW, "application/toml", &kinds("application/toml"), "toml", &HashMap::new());
         assert!(best(&toml).is_some());
         assert_eq!(toml[Path::new("/apps/kate.desktop")].endings, ["rs"]);
         let png = standings_from(&log, NOW, "image/png", &kinds("image/png"), "png", &HashMap::new());
         assert!(png.is_empty());
+    }
+
+    #[test]
+    fn a_pick_for_one_type_doesnt_decide_another() {
+        if !Path::new("/usr/share/mime/subclasses").exists() {
+            return;
+        }
+        // picked with Enter, never opened: it ranks first in the picker, and still asks
+        let explicit = HashMap::from([
+            ("text/rust".to_string(), PathBuf::from("/apps/kate.desktop")),
+            ("audio/x-opus+ogg".to_string(), PathBuf::from("/apps/vlc.desktop")),
+            ("audio/x-vorbis+ogg".to_string(), PathBuf::from("/apps/vlc.desktop")),
+        ]);
+        let json = standings_from("", NOW, "application/json", &kinds("application/json"), "json", &explicit);
+        assert!(best(&json).is_none());
+        let flac = standings_from("", NOW, "audio/flac", &kinds("audio/flac"), "flac", &explicit);
+        assert!(flac.get(Path::new("/apps/vlc.desktop")).is_some_and(|s| s.score > 0.0));
+        assert!(best(&flac).is_none());
     }
 
     #[test]

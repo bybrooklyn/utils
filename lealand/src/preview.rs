@@ -129,11 +129,53 @@ pub fn text(path: &Path, n: usize, width: u16) -> Option<Vec<Line<'static>>> {
     Some(ansi(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Code blocks already coloured, by language and code, so laying a page out again (on a resize,
+/// or when its pictures come in) doesn't run bat again.
+type Coloured = std::collections::HashMap<(String, String), Option<Vec<Line<'static>>>>;
+static COLOURED: std::sync::Mutex<Option<Coloured>> = std::sync::Mutex::new(None);
+
 /// A code block coloured by bat for its language; None when bat doesn't know it.
 pub fn highlight(code: &str, lang: &str) -> Option<Vec<Line<'static>>> {
     if lang.is_empty() {
         return None;
     }
+    let key = (lang.to_string(), code.to_string());
+    if let Some(hit) = COLOURED.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return hit.clone();
+    }
+    let got = bat_highlight(code, lang);
+    let mut m = COLOURED.lock().unwrap();
+    let m = m.get_or_insert_with(Default::default);
+    if m.len() > 1024 {
+        m.clear();
+    }
+    m.insert(key, got.clone());
+    got
+}
+
+/// Colours a page's code blocks that aren't yet, several at once, so a page with many of them
+/// takes about as long as one.
+pub fn highlight_all(blocks: Vec<(String, String)>) {
+    let todo: Vec<(String, String)> = {
+        let m = COLOURED.lock().unwrap();
+        blocks.into_iter().filter(|(l, c)| !l.is_empty() && m.as_ref().is_none_or(|m| !m.contains_key(&(l.clone(), c.clone())))).collect()
+    };
+    if todo.len() < 2 {
+        return;
+    }
+    let n = thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    thread::scope(|s| {
+        for part in todo.chunks(todo.len().div_ceil(n)) {
+            s.spawn(move || {
+                for (lang, code) in part {
+                    highlight(code, lang);
+                }
+            });
+        }
+    });
+}
+
+fn bat_highlight(code: &str, lang: &str) -> Option<Vec<Line<'static>>> {
     let mut child = Command::new("bat")
         .args(["--color=always", "--style=plain", "--paging=never"])
         .arg(format!("--language={lang}"))

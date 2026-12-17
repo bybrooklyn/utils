@@ -64,7 +64,8 @@ fn db() -> &'static Db {
                 match g.strip_prefix("*.") {
                     Some(ext) if !wild(ext) && cs => better(&mut d.ext_cs, ext.to_string(), w, m),
                     Some(ext) if !wild(ext) => better(&mut d.ext, ext.to_lowercase(), w, m),
-                    _ if !wild(g) => better(&mut d.literal, g.to_string(), w, m),
+                    _ if !wild(g) && cs => better(&mut d.literal, g.to_string(), w, m),
+                    _ if !wild(g) => better(&mut d.literal, g.to_lowercase(), w, m),
                     _ => d.globs.push((w, g.to_string(), m.to_string())),
                 }
             }
@@ -131,11 +132,11 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
 /// A file's type by its name, from the MIME database; None when the name doesn't say.
 fn by_name(name: &str) -> Option<String> {
     let d = db();
-    if let Some((_, m)) = d.literal.get(name) {
+    let lower = name.to_lowercase();
+    if let Some((_, m)) = d.literal.get(name).or_else(|| d.literal.get(&lower)) {
         return Some(m.clone());
     }
     // the longest ending that's known: .tar.gz before .gz
-    let lower = name.to_lowercase();
     for (i, _) in name.match_indices('.') {
         if let Some((_, m)) = d.ext_cs.get(&name[i + 1..]).or_else(|| d.ext.get(&lower[i + 1..])) {
             return Some(m.clone());
@@ -149,16 +150,19 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// A file's type: inode/directory for a folder, by its name when the name says, or else by
-/// what's in it (file(1) looks).
+/// A file's type: inode/directory for a folder, or what the desktop says (xdg-mime, which also
+/// looks inside: a script that runs python3 is text/x-python3), or else by its name from the
+/// MIME database, or by what file(1) finds in it.
 pub fn mime(file: &Path) -> String {
     if file.is_dir() {
         return "inode/directory".into();
     }
+    let f = file.to_string_lossy();
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let named = if cfg!(target_os = "macos") { None } else { by_name(&name) };
-    named
-        .or_else(|| run("file", &["-b", "--mime-type", "--", &file.to_string_lossy()]))
+    let desktop = if cfg!(target_os = "macos") { None } else { run("xdg-mime", &["query", "filetype", &f]) };
+    desktop
+        .or_else(|| if cfg!(target_os = "macos") { None } else { by_name(&name) })
+        .or_else(|| run("file", &["-b", "--mime-type", "--", &f]))
         .map(|m| canonical(&m))
         .unwrap_or_else(|| "application/octet-stream".into())
 }
@@ -394,6 +398,7 @@ mod tests {
         assert_eq!(by_name("README.md").as_deref(), Some("text/markdown")); // not the Mega Drive ROM, which weighs less
         assert_eq!(by_name("x.tar.gz").as_deref(), Some("application/x-compressed-tar"));
         assert_eq!(by_name("PHOTO.JPG").as_deref(), Some("image/jpeg"));
+        assert_eq!(by_name("Makefile").as_deref(), Some("text/x-makefile"));
         assert!(ancestors("application/toml").contains(&"text/plain".to_string()));
         assert!(ancestors("text/rust").contains(&"text/plain".to_string()));
         let svg = ancestors("image/svg+xml");
@@ -409,5 +414,29 @@ mod tests {
         assert!(glob(b"*.[ch]", b"x.h"));
         assert!(!glob(b"*.rs", b"main.rsx"));
         assert!(glob(b"?akefile", b"Makefile"));
+    }
+}
+
+#[cfg(test)]
+mod compare {
+    /// LEALAND_DIRS=~/utils:~/coding cargo test --release -- --ignored --nocapture against_xdg
+    #[test]
+    #[ignore]
+    fn against_xdg() {
+        let dirs = std::env::var("LEALAND_DIRS").unwrap_or_default();
+        let (mut n, mut bad) = (0, 0);
+        for d in dirs.split(':').filter(|d| !d.is_empty()) {
+            for e in ignore::WalkBuilder::new(d).max_depth(Some(4)).build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).take(400) {
+                let p = e.path();
+                let ours = super::mime(p);
+                let xdg = super::run("xdg-mime", &["query", "filetype", &p.to_string_lossy()]).map(|m| super::canonical(&m)).unwrap_or_default();
+                n += 1;
+                if ours != xdg {
+                    bad += 1;
+                    println!("{ours:<32} {xdg:<32} {}", p.display());
+                }
+            }
+        }
+        println!("{bad} of {n} differ");
     }
 }
