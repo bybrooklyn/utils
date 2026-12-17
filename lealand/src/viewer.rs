@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// What comes back from colouring a file on the side: the file, whether it's what changed in it,
+/// the lines (None when there's nothing), and a word on them.
+pub(crate) type Coloured = (PathBuf, bool, Option<Vec<Line<'static>>>, String);
+
+/// A search in the document: what's typed, whether it's still being typed, where it's found
+/// (row, and the columns from and to), and which of those is the one shown.
+pub(crate) struct Find {
+    pub q: String,
+    pub typing: bool,
+    pub hits: Vec<(usize, u16, u16)>,
+    pub at: usize,
+}
+
 impl App {
     /// Puts the picture in the viewer (zoomed, panned and on its current frame), or the
     /// selected one over the preview pane, or takes the old one away. Each picture is sent to the
@@ -224,6 +237,8 @@ impl App {
 
     /// Switches the viewer to another file, laid out afresh.
     pub(crate) fn show_doc(&mut self, path: PathBuf, scroll: usize) {
+        self.view_find = None;
+        self.view_diff = false;
         self.view_lines = None;
         self.doc_pics.clear();
         self.view_hover = None;
@@ -289,6 +304,8 @@ impl App {
             ViewBtn::PageUp => self.view_scroll(-page),
             ViewBtn::PageDown => self.view_scroll(page),
             ViewBtn::Top => self.view_scroll(isize::MIN),
+            ViewBtn::Search => self.view_find = Some(Find { q: String::new(), typing: true, hits: Vec::new(), at: 0 }),
+            ViewBtn::Diff => self.toggle_diff(),
             ViewBtn::End => self.view_scroll(isize::MAX),
             ViewBtn::Prev => self.view_step(false),
             ViewBtn::Next => self.view_step(true),
@@ -306,31 +323,132 @@ impl App {
     /// Reads a text file for the code layout the first time it's shown, and starts bat colouring
     /// it on the side; takes the colours in once they're done.
     pub(crate) fn pump_code(&mut self, path: &Path) {
-        if self.code_src.as_ref().is_none_or(|c| c.0 != path) {
-            let src = code::read(path, VIEW_MAX as usize);
-            self.code_src = Some((path.to_path_buf(), src.lines, src.status));
+        let diff = self.view_diff;
+        if self.code_src.as_ref().is_none_or(|c| c.0 != path) || self.code_diff != diff {
+            self.code_diff = diff;
             let (tx, rx) = mpsc::channel();
             let p = path.to_path_buf();
-            thread::spawn(move || {
-                let coloured = code::colour(&p);
-                let _ = tx.send((p, coloured));
-            });
+            if diff {
+                self.code_src = Some((p.clone(), vec![Line::from("reading what changed…".fg(pal::DIM))], "what changed".into()));
+                thread::spawn(move || {
+                    let (lines, say) = code::diff(&p).map_or((None, String::new()), |(l, s)| (Some(l), s));
+                    let _ = tx.send((p, true, lines, say));
+                });
+            } else {
+                let src = code::read(path, VIEW_MAX as usize);
+                self.code_src = Some((p.clone(), src.lines, src.status));
+                thread::spawn(move || {
+                    let coloured = code::colour(&p);
+                    let _ = tx.send((p, false, coloured, String::new()));
+                });
+            }
             self.code_rx = Some(rx);
         }
-        let Some(Ok((p, coloured))) = self.code_rx.as_ref().map(|rx| rx.try_recv()) else { return };
+        let Some(Ok((p, was_diff, lines, say))) = self.code_rx.as_ref().map(|rx| rx.try_recv()) else { return };
         self.code_rx = None;
-        if let (Some(lines), Some(c)) = (coloured, self.code_src.as_mut().filter(|c| c.0 == p)) {
-            // bat drops a last empty line, and gives up on a file that isn't text; then keep plain
-            if lines.len() + 1 >= c.1.len() {
+        let Some(c) = self.code_src.as_mut().filter(|c| c.0 == p && was_diff == self.code_diff) else { return };
+        match (was_diff, lines) {
+            (true, Some(lines)) => {
                 c.1 = lines;
-                self.view_lines = None;
+                c.2 = say;
             }
+            (true, None) => {
+                c.1 = vec![Line::from("nothing has changed since the last commit (or git doesn't know this folder); d shows the file".fg(pal::DIM))];
+                c.2 = "what changed: nothing".into();
+            }
+            // bat drops a last empty line, and gives up on a file that isn't text; then keep plain
+            (false, Some(lines)) if lines.len() + 1 >= c.1.len() => c.1 = lines,
+            _ => return,
+        }
+        self.view_lines = None;
+    }
+
+    /// d: what changed in the file since the last commit, and back to the file.
+    pub(crate) fn toggle_diff(&mut self) {
+        self.view_diff = !self.view_diff;
+        self.view_lines = None;
+        self.view_sel = None;
+        self.view_find = None;
+        if let Mode::View { scroll, .. } = &mut self.mode {
+            *scroll = 0;
+        }
+    }
+
+    /// Where `q` is in the document, row by row, leaving out gutters and bullets. Capitals in it
+    /// make it match case; otherwise it doesn't.
+    fn find_hits(&self, q: &str) -> Vec<(usize, u16, u16)> {
+        let Some((_, _, lines)) = &self.view_lines else { return Vec::new() };
+        let exact = q.chars().any(char::is_uppercase);
+        let fold = |c: char| if exact { c } else { c.to_lowercase().next().unwrap_or(c) };
+        let want: Vec<char> = q.chars().map(fold).collect();
+        let mut hits = Vec::new();
+        if want.is_empty() {
+            return hits;
+        }
+        for (row, line) in lines.iter().enumerate() {
+            let start = self.view_info.get(row).map_or(0, |r| r.start);
+            let cells: Vec<(u16, char)> = code::cells(line).into_iter().filter(|(x, _)| *x >= start).collect();
+            let chars: Vec<char> = cells.iter().map(|(_, c)| fold(*c)).collect();
+            let mut i = 0;
+            while i + want.len() <= chars.len() {
+                if chars[i..i + want.len()] == want[..] {
+                    let (lx, lc) = cells[i + want.len() - 1];
+                    hits.push((row, cells[i].0, lx + unicode_width::UnicodeWidthChar::width(lc).unwrap_or(1) as u16));
+                    i += want.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        hits
+    }
+
+    /// Finds the search again (it was typed into, or the page was laid out again), and with
+    /// `jump`, shows the first match from what's on screen down.
+    pub(crate) fn find_update(&mut self, jump: bool) {
+        let Some(q) = self.view_find.as_ref().map(|f| f.q.clone()) else { return };
+        let hits = self.find_hits(&q);
+        let top = match &self.mode {
+            Mode::View { scroll, .. } => *scroll,
+            _ => 0,
+        };
+        let at = hits.iter().position(|h| h.0 >= top).unwrap_or(0);
+        if let Some(f) = &mut self.view_find {
+            f.hits = hits;
+            f.at = at;
+        }
+        if jump {
+            self.find_show();
+        }
+    }
+
+    /// n and N: the next or the previous match, round to the start or the end.
+    pub(crate) fn find_step(&mut self, forward: bool) {
+        let Some(f) = &mut self.view_find else { return };
+        let n = f.hits.len();
+        if n == 0 {
+            return;
+        }
+        f.at = if forward { (f.at + 1) % n } else { (f.at + n - 1) % n };
+        self.find_show();
+    }
+
+    /// Scrolls so the match being shown is on screen, a third of the way down.
+    fn find_show(&mut self) {
+        let Some(row) = self.view_find.as_ref().and_then(|f| f.hits.get(f.at)).map(|h| h.0) else { return };
+        let rows = self.view_rows;
+        if let Mode::View { scroll, .. } = &mut self.mode
+            && (row < *scroll || row >= *scroll + rows)
+        {
+            *scroll = row.saturating_sub(rows / 3);
         }
     }
 
     pub(crate) fn close_view(&mut self) {
         self.mode = Mode::Browse;
         self.view_sel = None;
+        self.view_find = None;
+        self.view_diff = false;
         self.code_src = None;
         self.code_rx = None;
         self.view_info.clear();
@@ -468,6 +586,29 @@ impl App {
 
     /// A key in the viewer.
     pub(crate) fn view_key(&mut self, ch: Option<char>, combo: KeyCombination) {
+        // typing a search: the keys are for it
+        if let Some(f) = self.view_find.as_mut().filter(|f| f.typing) {
+            match (ch, combo) {
+                (Some(c), _) => {
+                    f.q.push(c);
+                    self.find_update(true);
+                }
+                (_, key!(backspace)) => {
+                    f.q.pop();
+                    if f.q.is_empty() {
+                        self.view_find = None;
+                    } else {
+                        self.find_update(true);
+                    }
+                }
+                (_, key!(enter)) => f.typing = false,
+                (_, key!(down) | key!(tab)) => self.find_step(true),
+                (_, key!(up)) => self.find_step(false),
+                (_, key!(esc)) => self.view_find = None,
+                _ => {}
+            }
+            return;
+        }
         let Mode::View { path, .. } = &self.mode else { return };
         let (pic, p, page) = (preview::is_image(path), path.clone(), self.view_rows.saturating_sub(1).max(1) as isize);
         let zoomed = pic && self.pic_view.zoom.is_some();
@@ -487,7 +628,12 @@ impl App {
                 self.pic_view.paused = !self.pic_view.paused;
                 self.pic_view.next = None;
             }
-            (_, key!(esc)) if self.view_sel.is_some() => self.view_sel = None,
+            (Some('/'), _) if !pic => self.view_find = Some(Find { q: String::new(), typing: true, hits: Vec::new(), at: 0 }),
+        (Some('n'), _) if !pic && self.view_find.is_some() => self.find_step(true),
+        (Some('N'), _) if !pic && self.view_find.is_some() => self.find_step(false),
+        (Some('d'), _) if !pic => self.toggle_diff(),
+        (_, key!(esc)) if self.view_find.is_some() => self.view_find = None,
+        (_, key!(esc)) if self.view_sel.is_some() => self.view_sel = None,
             (Some('y'), _) if self.view_sel.is_some() => self.copy_selection(),
         (_, key!(ctrl - a)) if !pic => self.select_all(),
             (_, key!(esc) | key!(left) | key!(backspace)) => self.view_back(),
@@ -553,7 +699,7 @@ impl App {
             // the left half of a picture goes back one, the right half on one
             MouseEventKind::Down(MouseButton::Left) if on_pic => self.view_step(m.column >= r.x + r.width / 2),
             MouseEventKind::Down(MouseButton::Right) => {
-                let items = menu::doc_items(self.view_sel.is_some(), pic);
+                let items = menu::doc_items(self.view_sel.is_some(), pic, self.view_diff);
                 let path = path.clone();
                 self.open_menu(items, (m.column, m.row), path);
             }
@@ -790,7 +936,7 @@ impl App {
             ];
             (info, keys)
         } else {
-            let md = is_markdown(&path);
+            let md = is_markdown(&path) && !self.view_diff;
             // markdown is read like a page: centred, at most 100 wide so lines stay readable. Code
             // sits at the left like in an editor, with a row of margin above and below.
             let text = if md {
@@ -822,6 +968,7 @@ impl App {
                 }
                 self.view_lines = Some((path.clone(), w, page.lines));
                 self.view_sel = None;
+                self.find_update(false);
                 // laid out again after a picture came in: back to the same place under the same heading
                 if let Some((a, off)) = self.view_keep.take()
                     && let Some((_, l)) = self.view_anchors.iter().find(|(x, _)| *x == a)
@@ -862,6 +1009,19 @@ impl App {
                     }
                 }
             }
+            // the search's matches, the one shown brightest
+            if let Some(find) = &self.view_find {
+                let buf = f.buffer_mut();
+                for (k, &(row, x0, x1)) in find.hits.iter().enumerate() {
+                    if row < scroll || row >= scroll + rows {
+                        continue;
+                    }
+                    let st = if k == find.at { Style::new().fg(Color::Rgb(0x16, 0x1a, 0x17)).bg(pal::AMBER) } else { Style::new().bg(Color::Rgb(0x5a, 0x48, 0x22)) };
+                    for x in x0..x1.min(text.width) {
+                        buf[(text.x + x, text.y + (row - scroll) as u16)].set_style(st);
+                    }
+                }
+            }
             // in code, the number of the line under the pointer is brighter
             if let Some(hover) = self.view_hover_row.and_then(|r| self.view_info.get(r)).map(|r| r.src) {
                 let buf = f.buffer_mut();
@@ -890,7 +1050,7 @@ impl App {
             let back = if self.view_back.is_empty() { "esc back" } else { "esc back a page" };
             if md {
                 let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} line{}", if len == 1 { "" } else { "s" }) };
-                (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)])
+                (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("/ search", ViewBtn::Search), ("d changes", ViewBtn::Diff), ("o in its app", ViewBtn::Open), (back, ViewBtn::Back)])
             } else {
                 // lines of the file, not rows on screen, which wrapping makes more of
                 let n = self.code_src.as_ref().map_or(0, |c| c.1.len());
@@ -898,7 +1058,8 @@ impl App {
                 let last = self.view_info.get((scroll + rows).min(len).saturating_sub(1)).map_or(0, |r| r.src) + 1;
                 let at = if len > rows { format!("lines {first}–{last} of {}", thousands(n)) } else { format!("{} line{}", thousands(n), if n == 1 { "" } else { "s" }) };
                 let what = self.code_src.as_ref().map_or(String::new(), |c| c.2.clone());
-                let keys = vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("g top", ViewBtn::Top), ("G end", ViewBtn::End), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)];
+                let d = if self.view_diff { "d the file" } else { "d changes" };
+                let keys = vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("g top", ViewBtn::Top), ("G end", ViewBtn::End), ("/ search", ViewBtn::Search), (d, ViewBtn::Diff), ("o in its app", ViewBtn::Open), (back, ViewBtn::Back)];
                 (format!("{at}  ·  {what}  ·  {size} "), keys)
             }
         };
@@ -911,6 +1072,12 @@ impl App {
             Span::raw(CRUMB_LOGO[2]),
             Span::styled(name, Style::new().fg(pal::TEXT).bold()),
         ]);
+        // a search: what it's for and which match this is
+        let info = match &self.view_find {
+            Some(f) if !f.q.is_empty() && f.hits.is_empty() => format!("no “{}”  ·  {info}", f.q),
+            Some(f) if !f.q.is_empty() => format!("“{}” {} of {}  ·  {info}", f.q, f.at + 1, f.hits.len()),
+            _ => info,
+        };
         let right = Line::from(info.fg(pal::DIM));
         let rw = right.width() as u16 + 1;
         f.render_widget(Paragraph::new(left), Rect { width: head.width.saturating_sub(rw + 1), ..head });
@@ -932,6 +1099,18 @@ impl App {
             spans.push(Span::styled(label, st));
             self.view_buttons.push((x, x + w, b));
             x += w;
+        }
+        // typing a search, the bottom line is where it's typed
+        if let Some(find) = self.view_find.as_ref().filter(|f| f.typing) {
+            self.view_buttons.clear();
+            let count = if find.q.is_empty() { String::new() } else if find.hits.is_empty() { "   no match".into() } else { format!("   {} of {}", find.at + 1, find.hits.len()) };
+            spans = vec![
+                "    /".fg(pal::AMBER).bold(),
+                find.q.clone().fg(pal::TEXT),
+                "▏".fg(pal::AMBER),
+                count.fg(pal::DIM),
+                "   ↓ ↑ next, previous  ·  enter keeps it, n N go on  ·  esc".fg(pal::FAINT),
+            ];
         }
         f.render_widget(Paragraph::new(Line::from(spans)), foot);
     }

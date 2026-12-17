@@ -59,6 +59,45 @@ pub fn colour(path: &Path) -> Option<Vec<Line<'static>>> {
     Some(crate::preview::ansi(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// What changed in a file since the last commit, as git shows it in colour, with a word on how
+/// much ("12 lines added, 3 taken away"). A file git doesn't know yet shows as all new. None
+/// when nothing changed, or it isn't in a git repository.
+pub fn diff(path: &Path) -> Option<(Vec<Line<'static>>, String)> {
+    let dir = path.parent()?;
+    let name = path.file_name()?;
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .arg("--")
+            .arg(name)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    // staged and not, against the last commit; a repository with no commits yet, against nothing
+    let mut text = git(&["diff", "--no-ext-diff", "--color=always", "HEAD"]).unwrap_or_default();
+    if text.trim().is_empty() {
+        text = git(&["diff", "--no-ext-diff", "--color=always"]).unwrap_or_default();
+    }
+    if text.trim().is_empty() && git(&["ls-files", "--others", "--exclude-standard"]).is_some_and(|o| !o.trim().is_empty()) {
+        let o = Command::new("git").arg("-C").arg(dir).args(["diff", "--no-ext-diff", "--color=always", "--no-index", "--", "/dev/null"]).arg(name).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        text = String::from_utf8_lossy(&o.stdout).into_owned();
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lines = crate::preview::ansi(&text);
+    let plain = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let added = lines.iter().map(plain).filter(|t| t.starts_with('+') && !t.starts_with("+++")).count();
+    let gone = lines.iter().map(plain).filter(|t| t.starts_with('-') && !t.starts_with("---")).count();
+    let say = |n: usize, what: &str| format!("{n} line{} {what}", if n == 1 { "" } else { "s" });
+    Some((lines, format!("what changed: {}, {}", say(added, "added"), say(gone, "taken away"))))
+}
+
 /// The lines laid out `width` columns wide, gutter and all, with what each row is.
 pub fn layout(src: &[Line<'static>], width: u16) -> (Vec<Line<'static>>, Vec<RowInfo>) {
     let digits = src.len().max(1).to_string().len().max(3);

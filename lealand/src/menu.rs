@@ -18,6 +18,7 @@ pub(crate) enum Item {
     Copy,
     Cut,
     PasteInto,
+    Changes,
     // the folder
     NewFolder,
     FolderWith,
@@ -31,6 +32,9 @@ pub(crate) enum Item {
     // the viewer
     CopyText,
     SelectAll,
+    Search,
+    Diff,
+    Undiff,
     OpenApp,
     Back,
 }
@@ -49,6 +53,7 @@ impl Item {
             Item::Copy => ('y', "copy"),
             Item::Cut => ('x', "cut, to move"),
             Item::PasteInto => ('p', "paste into it"),
+            Item::Changes => ('d', "what changed (git)"),
             Item::NewFolder => ('n', "new folder here"),
             Item::FolderWith => ('w', "open this folder with…"),
             Item::FolderPath => ('c', "copy this folder's path"),
@@ -62,6 +67,9 @@ impl Item {
             Item::Undo => ('u', "undo"),
             Item::CopyText => ('y', "copy"),
             Item::SelectAll => ('a', "select all"),
+            Item::Search => ('/', "search…"),
+            Item::Diff => ('d', "what changed (git)"),
+            Item::Undiff => ('d', "the file itself"),
             Item::OpenApp => ('o', "open in its app"),
             Item::Back => ('b', "back"),
         }
@@ -80,10 +88,13 @@ pub(crate) struct Menu {
 
 /// What a row's menu offers for a folder, or a file (with View when the viewer can show it),
 /// and pasting into a folder when something's waiting to be pasted.
-pub(crate) fn row_items(dir: bool, viewable: bool, can_paste: bool) -> Vec<Item> {
+pub(crate) fn row_items(dir: bool, viewable: bool, can_paste: bool, changed: bool) -> Vec<Item> {
     let mut v = Vec::new();
     if !dir && viewable {
         v.push(Item::View);
+    }
+    if !dir && changed {
+        v.push(Item::Changes);
     }
     v.extend([Item::Open, Item::OpenWith, Item::Mark, Item::Copy, Item::Cut]);
     if dir && can_paste {
@@ -108,13 +119,13 @@ pub(crate) fn folder_items(can_paste: bool, can_undo: bool, next_sort: Sort) -> 
 }
 
 /// What the viewer's menu offers; copying only when something is selected.
-pub(crate) fn doc_items(selected: bool, picture: bool) -> Vec<Item> {
+pub(crate) fn doc_items(selected: bool, picture: bool, diff: bool) -> Vec<Item> {
     let mut v = Vec::new();
     if selected {
         v.push(Item::CopyText);
     }
     if !picture {
-        v.push(Item::SelectAll);
+        v.extend([Item::SelectAll, Item::Search, if diff { Item::Undiff } else { Item::Diff }]);
     }
     v.extend([Item::OpenApp, Item::CopyPath, Item::Back]);
     v
@@ -151,7 +162,8 @@ impl App {
                 self.click_at = None;
                 let paste = self.register.is_some();
                 let e = &self.entries[i];
-                let items = row_items(e.dir, !e.dir && viewable(&e.path, e.size), paste);
+                let changed = self.git.contains_key(&e.name);
+                let items = row_items(e.dir, !e.dir && viewable(&e.path, e.size), paste, changed);
                 let path = e.path.clone();
                 self.open_menu(items, (m.column, m.row), path);
             }
@@ -245,6 +257,12 @@ impl App {
             Item::Refresh => self.refresh(),
             Item::CopyText => self.copy_selection(),
             Item::SelectAll => self.select_all(),
+            Item::Search => self.view_find = Some(viewer::Find { q: String::new(), typing: true, hits: Vec::new(), at: 0 }),
+            Item::Diff | Item::Undiff => self.toggle_diff(),
+            Item::Changes => {
+                self.view(path);
+                self.view_diff = true;
+            }
             Item::OpenApp => {
                 self.close_view();
                 self.open(path, false);
@@ -282,17 +300,20 @@ mod tests {
 
     #[test]
     fn menus_offer_the_right_things() {
-        assert_eq!(row_items(true, false, false)[0], Item::Open);
-        assert_eq!(row_items(false, true, false)[0], Item::View);
-        assert!(!row_items(false, false, true).contains(&Item::View));
-        assert!(row_items(true, false, true).contains(&Item::PasteInto));
-        assert!(!row_items(false, false, true).contains(&Item::PasteInto)); // only into a folder
+        assert_eq!(row_items(true, false, false, false)[0], Item::Open);
+        assert_eq!(row_items(false, true, false, false)[0], Item::View);
+        assert!(!row_items(false, false, true, false).contains(&Item::View));
+        assert!(row_items(true, false, true, false).contains(&Item::PasteInto));
+        assert!(!row_items(false, false, true, false).contains(&Item::PasteInto)); // only into a folder
+        assert!(row_items(false, true, false, true).contains(&Item::Changes));
+        assert!(!row_items(true, false, false, true).contains(&Item::Changes)); // not for a folder
         assert!(!folder_items(false, false, Sort::Size).contains(&Item::Paste));
-        assert!(doc_items(true, false).contains(&Item::CopyText));
-        assert!(!doc_items(false, false).contains(&Item::CopyText));
-        assert!(!doc_items(false, true).contains(&Item::SelectAll));
+        assert!(doc_items(true, false, false).contains(&Item::CopyText));
+        assert!(!doc_items(false, false, false).contains(&Item::CopyText));
+        assert!(!doc_items(false, true, false).contains(&Item::SelectAll));
+        assert!(doc_items(false, false, true).contains(&Item::Undiff));
         // in every menu, each item's key is different, so a letter always means one thing
-        for items in [row_items(false, true, true), row_items(true, false, true), folder_items(true, true, Sort::Size), doc_items(true, false)] {
+        for items in [row_items(false, true, true, true), row_items(true, false, true, false), folder_items(true, true, Sort::Size), doc_items(true, false, false)] {
             let keys: Vec<char> = items.iter().map(|i| i.label().0).collect();
             assert!(keys.iter().all(|k| keys.iter().filter(|o| *o == k).count() == 1), "{items:?}");
         }

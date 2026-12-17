@@ -346,6 +346,7 @@ impl App {
                     ("", "g G top and end, ctrl d u half a page"),
                     ("", "+ − 0 1 zoom a picture, drag to move"),
                     ("", "drag over text to copy it, y again"),
+                    ("", "/ search, n N, d what git changed"),
                     ("", "o opens it in its app, esc back"),
                     ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),

@@ -160,6 +160,8 @@ enum ViewBtn {
     PageDown,
     Top,
     End,
+    Search,
+    Diff,
     Prev,
     Next,
     ZoomIn,
@@ -211,7 +213,10 @@ struct App {
     view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
     view_info: Vec<code::RowInfo>, // what each of those rows is: its line in the file, and where its text starts
     code_src: Option<(PathBuf, Vec<Line<'static>>, String)>, // a text file read for the viewer, and what it is
-    code_rx: Option<mpsc::Receiver<(PathBuf, Option<Vec<Line<'static>>>)>>, // its colours, from bat
+    code_rx: Option<mpsc::Receiver<viewer::Coloured>>, // its colours from bat, or what changed in it from git
+    code_diff: bool, // code_src is what changed in the file, not the file
+    view_diff: bool, // the viewer shows what changed (d)
+    view_find: Option<viewer::Find>, // a search in the document (/)
     view_hover_row: Option<usize>, // the row under the pointer
     view_sel: Option<DocSel>, // text selected with the mouse
     view_click: Option<(Instant, u16, u16, u8)>, // the last press, for double and triple clicks
@@ -516,6 +521,9 @@ impl App {
             view_info: Vec::new(),
             code_src: None,
             code_rx: None,
+            code_diff: false,
+            view_diff: false,
+            view_find: None,
             view_hover_row: None,
             view_sel: None,
             view_click: None,
