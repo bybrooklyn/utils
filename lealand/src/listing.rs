@@ -84,6 +84,7 @@ impl App {
         }
         self.dir = dir.clone();
         self.hover = None; // the crumbs moved under the pointer
+        self.marked.clear(); // marks are for the folder they were made in
         self.scroll = 0;
         self.git.clear();
         self.read_err = None;

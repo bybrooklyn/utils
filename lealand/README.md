@@ -24,7 +24,9 @@ Nothing waits on the disk. Folders are read on a thread of their own: a quick on
 - **/** jumps to any folder. Type part of its name and press tab.
 - **a folder's name**, typed out in full, goes into it. `src` in a project goes into `src`. Chords come first: if a chord starts with the same letters, the chord runs.
 - **:** is a small command line. `cd lealand`, `cd ..` and `cd ~/data` move, and a name that isn't here goes through the `/` jump, so `cd novean` works from anywhere. Tab completes folder names. Anything else, like `claude`, `mkdir x` or `code .`, runs in the shell in this folder on a screen of its own, and a key after it brings ll back with that screen gone. ↑ ↓ bring back earlier commands.
-- **D** moves the file or folder under the cursor to the trash straight away, without asking (`rm` asks first). Type folder names in lowercase, so `Downloads` doesn't start with a D. A chord of your own that starts with D takes over the key.
+- **D** moves the file or folder under the cursor (or every marked one) to the trash straight away, without asking (`rm` asks first). Type folder names in lowercase, so `Downloads` doesn't start with a D. A chord of your own that starts with D takes over the key.
+- **space** marks the file under the cursor and moves down (space again unmarks it), and **ctrl a** marks everything here. Marked files show a dot and their name in amber; `yy`, `dd`, `D` and `rm` act on all of them, and esc lets go of them.
+- **ctrl z** undoes the last trash (putting it back where it was, from the desktop's trash), move, copy (the copies go to the trash), rename or new folder, and the one before that, as far back as ll has been open.
 - **esc esc** quits and leaves the shell where it was.
 - **the mouse** works too: click a row to pick it, click it again to open it, scroll with the wheel.
   Right-click a row for a menu: view, open (in its app), open with… (on a folder too), rename,
@@ -51,7 +53,9 @@ Each key of a chord has to come within a second of the last one, and while you'r
 - **op** open the file (or folder) with a different app
 - **mk** make a folder. Type its name in the top line and press Enter
 - **mkcl** make a folder, cd into it and run `claude`
-- **rm** move the file or folder to the trash, after a y/n
+- **rm** move the file or folder (or the marked ones) to the trash, after a y/n
+- **yy** copy the marked files, or the one under the cursor, and **dd** cut them, to move them. They also go on the desktop's clipboard as files, so Dolphin can paste them
+- **pp** paste them here: a copy, or for a cut, moved here. A name already here gets " (2)" rather than being written over, and a big copy goes on in the background (the footer says how far it's got) while you keep using ll. Files copied in Dolphin paste too
 - **?** the wordmark beside this machine's details, then every chord and key as key caps in groups. ↑ ↓ scroll it when it doesn't fit
 
 The chords live in `~/.config/lealand/lealand.csv`, one per row, so a spreadsheet can edit them too:
@@ -63,7 +67,7 @@ cl,exit,claude --continue
 ko,spawn,konsole
 ```
 
-Delete a row to drop a chord. `mkdir` and `mkdir-exit <command>` ask for a folder name, and `trash` asks before moving things to the trash. `spawn` runs a command in the current folder with no terminal, for apps with their own window, and ll stays open. `exit` quits and runs the command in your shell after the cd, so terminal programs go there. A `spawn` command gets the file under the cursor as `$f`.
+Delete a row to drop a chord (the ones lealand gained after your lealand.csv was written, like `yy`, `dd` and `pp`, stay unless a row for them says `none`). `mkdir` and `mkdir-exit <command>` ask for a folder name, and `trash` asks before moving things to the trash. `spawn` runs a command in the current folder with no terminal, for apps with their own window, and ll stays open. `exit` quits and runs the command in your shell after the cd, so terminal programs go there. A `spawn` command gets the file under the cursor as `$f`.
 
 ## Jumping
 

@@ -198,9 +198,13 @@ impl App {
                     Line::from(format!("{} ", tilde(&self.dir)).fg(pal::DIM)),
                 )
             }
-            Mode::Confirm(p) => {
-                let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                (Line::from(vec!["   trash ".fg(pal::RED), name.bold(), "?".into()]), Line::from("y moves it to the trash, any other key keeps it ".fg(pal::DIM)))
+            Mode::Confirm(paths) => {
+                let what = match &paths[..] {
+                    [one] => one.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+                    many => format!("{} marked items", many.len()),
+                };
+                let it = if paths.len() == 1 { "it" } else { "them" };
+                (Line::from(vec!["   trash ".fg(pal::RED), what.bold(), "?".into()]), Line::from(format!("y moves {it} to the trash, any other key keeps {it} ").fg(pal::DIM)))
             }
             _ => (self.crumbs(), self.status()),
         }
@@ -309,7 +313,7 @@ impl App {
         let mut groups: Vec<(&str, Vec<(String, String)>)> = vec![("open and run", vec![]), ("make and tidy", vec![]), ("lealand", vec![])];
         for c in &self.chords {
             let g = match c.act {
-                Action::Mkdir(_) | Action::Trash => 1,
+                Action::Mkdir(_) | Action::Trash | Action::Copy | Action::Cut | Action::Paste => 1,
                 Action::Quit | Action::Help | Action::Full => 2,
                 _ => 0,
             };
@@ -327,6 +331,9 @@ impl App {
                     ("/", "jump to any folder"),
                     (":", "cd, or a shell command"),
                     ("D", "to the trash, no questions"),
+                    ("space", "mark, for yy dd D and rm"),
+                    ("ctrl a", "mark everything here"),
+                    ("ctrl z", "undo a trash, move, copy, rename"),
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "g G top and end, ctrl d u half a page"),
@@ -415,6 +422,7 @@ impl App {
             _ if self.menu.is_some() => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
             Mode::Help => "↑ ↓ scroll  ·  any other key closes  ·  chords in ~/.config/lealand/lealand.csv, settings in lealand.toml".to_string(),
             _ if !self.pending.is_empty() => return self.chord_hints(),
+            _ if self.file_hints().is_some() => return Line::from(format!("    {}", self.file_hints().unwrap_or_default()).fg(pal::AMBER)),
             _ => {
                 let folders = self.entries.iter().filter(|e| e.dir).count();
                 let hidden = self.entries.iter().filter(|e| e.hidden).count();
@@ -555,8 +563,11 @@ impl App {
             None => (" ", dim),
         };
         let selected = i == self.sel;
+        // marked with space: a dot in the margin, and the name in amber
+        let marked = self.marked.contains(&e.path);
+        let base = if marked { base.fg(pal::AMBER) } else { base };
         let mut l = Line::from(vec![
-            Span::raw(" "),
+            Span::styled(if marked { "•" } else { " " }, Style::new().fg(pal::AMBER)),
             Span::styled(if selected { "▎ " } else { "  " }, Style::new().fg(pal::DIR)),
             Span::styled(format!("{}  ", icons::icon(&e.name, e.dir, e.link.is_some(), e.exec, selected)), base.remove_modifier(Modifier::BOLD)),
             Span::styled(fit(&name, name_w), base),

@@ -5,6 +5,7 @@ mod apps;
 mod code;
 mod config;
 mod draw;
+mod files;
 mod icons;
 mod jump;
 mod listing;
@@ -66,6 +67,9 @@ enum Action {
     OpenWith,
     Mkdir(Option<String>),
     Trash,
+    Copy,
+    Cut,
+    Paste,
     Exit(String),
     Spawn(String),
 }
@@ -91,7 +95,7 @@ enum Mode {
     Pick { file: PathBuf, mime: String, apps: Vec<apps::App>, handles: usize, used: Vec<(usize, usize)>, filter: String, sel: usize, current: Option<PathBuf>, more: bool },
     Name { text: String, then: Option<String> },
     Cmd { text: String, back: usize },
-    Confirm(PathBuf),
+    Confirm(Vec<PathBuf>), // trash these? y or n
     View { path: PathBuf, scroll: usize }, // reading a file, or looking at a picture, fullscreen
     Rename { from: PathBuf, text: String },
 }
@@ -205,6 +209,10 @@ struct App {
     dragging: bool, // the scrollbar's thumb is held
     menu: Option<menu::Menu>, // the right-click menu, over whatever is showing
     frame: Rect,              // where ll drew last, in the terminal
+    marked: Vec<PathBuf>,     // files marked with space, here
+    register: Option<files::Register>, // what yy or dd left to paste
+    undo: Vec<files::Undo>,   // what ctrl z can undo, newest last
+    job: Option<files::Job>,  // a copy or move under way
     doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
     term_ids: HashMap<(PathBuf, usize, u32), u32>, // pictures the terminal holds (by frame and width read at), by the id they were sent as
     term_order: std::collections::VecDeque<PathBuf>, // newest last, so the oldest can be freed
@@ -501,6 +509,10 @@ impl App {
             dragging: false,
             menu: None,
             frame: Rect::default(),
+            marked: Vec::new(),
+            register: None,
+            undo: Vec::new(),
+            job: None,
             doc_pics: Vec::new(),
             term_ids: HashMap::new(),
             term_order: Default::default(),
@@ -576,6 +588,7 @@ impl App {
             || self.git_rx.is_some()
             || self.reading.is_some()
             || self.sys_rx.is_some()
+            || self.job.is_some()
             || self.code_rx.is_some()
             || self.pictures.busy()
             || self.web.busy()
@@ -617,6 +630,7 @@ impl App {
         self.pictures.pump();
         self.animate();
         self.pump_web();
+        self.pump_job();
         self.sel_edge();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
@@ -684,11 +698,11 @@ impl App {
                     self.mode = Mode::Browse;
                 }
             },
-            Mode::Confirm(path) => {
-                let p = path.clone();
+            Mode::Confirm(paths) => {
+                let paths = std::mem::take(paths);
                 self.mode = Mode::Browse;
                 if ch == Some('y') {
-                    self.trash(p);
+                    self.trash_many(paths);
                 }
             }
             Mode::Cmd { text, back } => match (ch, combo) {
@@ -846,7 +860,11 @@ impl App {
                     self.mode = Mode::Jump { q: String::new(), at: Instant::now(), sel: 0, hits: Vec::new() };
                     self.search(""); // your most-visited folders, before you type anything
                 }
+                // space marks, unless it's finishing a chord
+                (Some(' '), _) if self.pending.is_empty() => self.toggle_mark(),
                 (Some(c), _) => self.feed(c),
+                (_, key!(ctrl - z)) => self.undo_last(),
+                (_, key!(ctrl - a)) => self.mark_all(),
                 (_, key!(up)) => self.step(-1),
                 (_, key!(down)) => self.step(1),
                 (_, key!(ctrl - up)) => self.step(-5),
@@ -873,6 +891,8 @@ impl App {
                 (_, key!(esc)) => {
                     if !self.pending.is_empty() {
                         self.pending.clear();
+                    } else if !self.marked.is_empty() {
+                        self.marked.clear();
                     } else if self.esc_at.take().is_some() {
                         self.done = true; // esc esc: leave without moving the shell
                     } else {
@@ -938,6 +958,7 @@ impl App {
         if let Err(e) = fs::rename(from, &dest) {
             return self.flash(format!("couldn't rename it: {}", e.kind()));
         }
+        self.undo.push(files::Undo::Renamed(from.to_path_buf(), dest.clone()));
         // its total carries over to the new name
         if let Some(t) = self.sizes.remove(from) {
             self.sizes.insert(dest.clone(), t);
@@ -1092,14 +1113,11 @@ impl App {
         if self.pending_at.elapsed() > self.cfg.gap {
             self.typed.clear();
         }
-        // D: straight to the trash, unless it's partway through a name or a chord of your own uses it
+        // D: straight to the trash (the marked files, or the one under the cursor), unless it's
+        // partway through a name or a chord of your own uses it
         if c == 'D' && self.typed.is_empty() && self.pending.is_empty() && !self.chords.iter().any(|ch| ch.keys.starts_with('D')) {
-            if let Some(e) = self.selected() {
-                let (path, name) = (e.path.clone(), e.name.clone());
-                if self.trash(path) {
-                    self.flash(format!("trashed {name}"));
-                }
-            }
+            let t = self.targets();
+            self.trash_many(t);
             return;
         }
         self.pending_at = Instant::now();
@@ -1175,10 +1193,14 @@ impl App {
             }
             Action::Mkdir(then) => self.mode = Mode::Name { text: String::new(), then },
             Action::Trash => {
-                if let Some(e) = self.selected() {
-                    self.mode = Mode::Confirm(e.path.clone());
+                let t = self.targets();
+                if !t.is_empty() {
+                    self.mode = Mode::Confirm(t);
                 }
             }
+            Action::Copy => self.yank(self.targets(), false),
+            Action::Cut => self.yank(self.targets(), true),
+            Action::Paste => self.paste(self.dir.clone()),
             Action::Spawn(cmd) => {
                 let mut c = Command::new("sh");
                 c.arg("-c").arg(&cmd).current_dir(&self.dir).env("PWD", &self.dir);
@@ -1197,8 +1219,13 @@ impl App {
             return;
         }
         let path = self.dir.join(name);
+        // the first folder that's new, which undo takes away again
+        let new = path.ancestors().filter(|a| a.starts_with(&self.dir) && *a != self.dir && !a.exists()).last().map(Path::to_path_buf);
         if let Err(e) = fs::create_dir_all(&path) {
             return self.flash(format!("couldn't make {name}: {}", e.kind()));
+        }
+        if let Some(n) = new.filter(|_| then.is_none()) {
+            self.undo.push(files::Undo::Made(n));
         }
         match then {
             Some(cmd) => {
@@ -1212,20 +1239,6 @@ impl App {
                 self.reload(Select::Name(first));
             }
         }
-    }
-
-    /// Into the desktop trash (Dolphin or Finder can put it back), not deleted.
-    fn trash(&mut self, path: PathBuf) -> bool {
-        if let Err(why) = platform::trash(&path) {
-            self.flash(format!("couldn't trash it: {why}"));
-            return false;
-        }
-        self.forget_size(&path);
-        self.sizes.retain(|p, _| !p.starts_with(&path));
-        self.previews.1.remove(&path);
-        self.pictures.forget(&path);
-        self.reload(Select::Index(self.sel));
-        true
     }
 
     /// Opens a file (or with op, a folder) with the app picked for its type, or the one you've
@@ -1484,6 +1497,9 @@ fn describe(a: &Action) -> String {
         Action::Mkdir(None) => "make a folder here".into(),
         Action::Mkdir(Some(c)) => format!("make a folder, cd into it and run {}", friendly(c)),
         Action::Trash => "move to the trash (asks first)".into(),
+        Action::Copy => "copy the marked files, or this one".into(),
+        Action::Cut => "cut the marked files, or this one, to move".into(),
+        Action::Paste => "paste here what was copied or cut".into(),
         Action::Exit(c) => format!("quit, cd here and run {}", friendly(c)),
         Action::Spawn(c) => format!("open {} here", friendly(c)),
     }
@@ -1552,7 +1568,11 @@ fn remember_command(line: &str) {
 /// The chords from lealand.csv, one row each: keys, action, command.
 fn load_chords() -> (Vec<Chord>, Option<String>) {
     let (mut v, mut err): (Vec<Chord>, _) = (Vec::new(), None);
-    for (keys, kind, rest) in config::chord_rows() {
+    let rows = config::chord_rows();
+    // chords lealand gained after your lealand.csv was written: there unless a row says otherwise
+    // (a row with the action none turns one off)
+    let added: Vec<(String, String, String)> = config::ADDED_CHORDS.iter().filter(|(k, _, _)| !rows.iter().any(|r| r.0 == *k)).map(|(k, a, c)| (k.to_string(), a.to_string(), c.to_string())).collect();
+    for (keys, kind, rest) in rows.into_iter().chain(added) {
         v.retain(|c| c.keys != keys);
         let act = match kind.as_str() {
             "quit" => Action::Quit,
@@ -1562,6 +1582,9 @@ fn load_chords() -> (Vec<Chord>, Option<String>) {
             "mkdir" => Action::Mkdir(None),
             "mkdir-exit" => Action::Mkdir(Some(rest)),
             "trash" => Action::Trash,
+            "copy" => Action::Copy,
+            "cut" => Action::Cut,
+            "paste" => Action::Paste,
             "exit" => Action::Exit(rest),
             "spawn" => Action::Spawn(config::native_command(&rest)),
             "none" => continue,

@@ -14,11 +14,18 @@ pub(crate) enum Item {
     Rename,
     CopyPath,
     Trash,
+    Mark,
+    Copy,
+    Cut,
+    PasteInto,
     // the folder
     NewFolder,
     FolderWith,
     FolderPath,
     Refresh,
+    Paste,
+    MarkAll,
+    Undo,
     // the viewer
     CopyText,
     SelectAll,
@@ -36,10 +43,17 @@ impl Item {
             Item::Rename => ('r', "rename"),
             Item::CopyPath => ('c', "copy path"),
             Item::Trash => ('t', "trash"),
+            Item::Mark => ('m', "mark / unmark"),
+            Item::Copy => ('y', "copy"),
+            Item::Cut => ('x', "cut, to move"),
+            Item::PasteInto => ('p', "paste into it"),
             Item::NewFolder => ('n', "new folder here"),
             Item::FolderWith => ('w', "open this folder with…"),
             Item::FolderPath => ('c', "copy this folder's path"),
             Item::Refresh => ('r', "read it again"),
+            Item::Paste => ('p', "paste here"),
+            Item::MarkAll => ('a', "mark everything"),
+            Item::Undo => ('u', "undo"),
             Item::CopyText => ('y', "copy"),
             Item::SelectAll => ('a', "select all"),
             Item::OpenApp => ('o', "open in its app"),
@@ -58,18 +72,33 @@ pub(crate) struct Menu {
     pub path: PathBuf,
 }
 
-/// What a row's menu offers for a folder, or a file (with View when the viewer can show it).
-pub(crate) fn row_items(dir: bool, viewable: bool) -> Vec<Item> {
-    match (dir, viewable) {
-        (true, _) => vec![Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
-        (false, true) => vec![Item::View, Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
-        (false, false) => vec![Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
+/// What a row's menu offers for a folder, or a file (with View when the viewer can show it),
+/// and pasting into a folder when something's waiting to be pasted.
+pub(crate) fn row_items(dir: bool, viewable: bool, can_paste: bool) -> Vec<Item> {
+    let mut v = Vec::new();
+    if !dir && viewable {
+        v.push(Item::View);
     }
+    v.extend([Item::Open, Item::OpenWith, Item::Mark, Item::Copy, Item::Cut]);
+    if dir && can_paste {
+        v.push(Item::PasteInto);
+    }
+    v.extend([Item::Rename, Item::CopyPath, Item::Trash]);
+    v
 }
 
 /// What the folder's menu offers, on the empty part of the listing.
-pub(crate) fn folder_items() -> Vec<Item> {
-    vec![Item::NewFolder, Item::FolderWith, Item::FolderPath, Item::Refresh]
+pub(crate) fn folder_items(can_paste: bool, can_undo: bool) -> Vec<Item> {
+    let mut v = vec![Item::NewFolder];
+    if can_paste {
+        v.push(Item::Paste);
+    }
+    v.push(Item::MarkAll);
+    if can_undo {
+        v.push(Item::Undo);
+    }
+    v.extend([Item::FolderWith, Item::FolderPath, Item::Refresh]);
+    v
 }
 
 /// What the viewer's menu offers; copying only when something is selected.
@@ -114,12 +143,16 @@ impl App {
             Some(i) => {
                 self.sel = i;
                 self.click_at = None;
+                let paste = self.register.is_some();
                 let e = &self.entries[i];
-                let items = row_items(e.dir, !e.dir && viewable(&e.path, e.size));
+                let items = row_items(e.dir, !e.dir && viewable(&e.path, e.size), paste);
                 let path = e.path.clone();
                 self.open_menu(items, (m.column, m.row), path);
             }
-            None => self.open_menu(folder_items(), (m.column, m.row), self.dir.clone()),
+            None => {
+                let items = folder_items(self.register.is_some(), !self.undo.is_empty());
+                self.open_menu(items, (m.column, m.row), self.dir.clone());
+            }
         }
     }
 
@@ -183,7 +216,20 @@ impl App {
                 self.mode = Mode::Rename { from: path, text };
             }
             Item::CopyPath | Item::FolderPath => self.copy(&path),
-            Item::Trash => self.mode = Mode::Confirm(path),
+            Item::Trash => self.mode = Mode::Confirm(self.targets_for(&path)),
+            Item::Mark => {
+                match self.marked.iter().position(|p| *p == path) {
+                    Some(i) => {
+                        self.marked.remove(i);
+                    }
+                    None => self.marked.push(path),
+                }
+            }
+            Item::Copy => self.yank(self.targets_for(&path), false),
+            Item::Cut => self.yank(self.targets_for(&path), true),
+            Item::PasteInto | Item::Paste => self.paste(path),
+            Item::MarkAll => self.mark_all(),
+            Item::Undo => self.undo_last(),
             Item::NewFolder => self.act(Action::Mkdir(None)),
             Item::Refresh => self.refresh(),
             Item::CopyText => self.copy_selection(),
@@ -225,14 +271,17 @@ mod tests {
 
     #[test]
     fn menus_offer_the_right_things() {
-        assert_eq!(row_items(true, false)[0], Item::Open);
-        assert_eq!(row_items(false, true)[0], Item::View);
-        assert!(!row_items(false, false).contains(&Item::View));
+        assert_eq!(row_items(true, false, false)[0], Item::Open);
+        assert_eq!(row_items(false, true, false)[0], Item::View);
+        assert!(!row_items(false, false, true).contains(&Item::View));
+        assert!(row_items(true, false, true).contains(&Item::PasteInto));
+        assert!(!row_items(false, false, true).contains(&Item::PasteInto)); // only into a folder
+        assert!(!folder_items(false, false).contains(&Item::Paste));
         assert!(doc_items(true, false).contains(&Item::CopyText));
         assert!(!doc_items(false, false).contains(&Item::CopyText));
         assert!(!doc_items(false, true).contains(&Item::SelectAll));
         // in every menu, each item's key is different, so a letter always means one thing
-        for items in [row_items(false, true), row_items(true, false), folder_items(), doc_items(true, false)] {
+        for items in [row_items(false, true, true), row_items(true, false, true), folder_items(true, true), doc_items(true, false)] {
             let keys: Vec<char> = items.iter().map(|i| i.label().0).collect();
             assert!(keys.iter().all(|k| keys.iter().filter(|o| *o == k).count() == 1), "{items:?}");
         }
