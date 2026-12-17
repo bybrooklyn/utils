@@ -2,6 +2,7 @@
 //! It prints where you ended up (and maybe a command) on stdout; the zsh `ll` function cds and runs it.
 
 mod apps;
+mod code;
 mod config;
 mod icons;
 mod jump;
@@ -96,6 +97,8 @@ enum ViewBtn {
     Down,
     PageUp,
     PageDown,
+    Top,
+    End,
     Prev,
     Next,
     Open,
@@ -161,6 +164,10 @@ struct App {
     shown_image: Option<(PathBuf, Rect)>,
     view_from_inline: bool, // the viewer took over from the inline view, so closing it goes back
     view_lines: Option<(PathBuf, u16, Vec<Line<'static>>)>, // the file being read, laid out this wide
+    view_info: Vec<code::RowInfo>, // what each of those rows is: its line in the file, and where its text starts
+    code_src: Option<(PathBuf, Vec<Line<'static>>, String)>, // a text file read for the viewer, and what it is
+    code_rx: Option<mpsc::Receiver<(PathBuf, Option<Vec<Line<'static>>>)>>, // its colours, from bat
+    view_hover_row: Option<usize>, // the row under the pointer
     view_rows: usize,
     view_area: Rect, // where the viewer draws a picture
     view_links: Vec<markdown::Link>, // the links in the markdown being read, where they're drawn
@@ -441,6 +448,10 @@ impl App {
             shown_image: None,
             view_from_inline: false,
             view_lines: None,
+            view_info: Vec::new(),
+            code_src: None,
+            code_rx: None,
+            view_hover_row: None,
             view_rows: 1,
             view_area: Rect::default(),
             view_links: Vec::new(),
@@ -528,6 +539,7 @@ impl App {
             || self.git_rx.is_some()
             || self.reading.is_some()
             || self.sys_rx.is_some()
+            || self.code_rx.is_some()
             || !self.walking.is_empty()
             || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
             || matches!(self.mode, Mode::Jump { .. })
@@ -910,8 +922,10 @@ impl App {
                     (_, key!(up)) => self.view_scroll(-1),
                     (Some(' '), _) | (_, key!(pagedown)) => self.view_scroll(page),
                     (_, key!(pageup)) => self.view_scroll(-page),
-                    (_, key!(home)) => self.view_scroll(isize::MIN),
-                    (_, key!(end)) => self.view_scroll(isize::MAX),
+                    (Some('g'), _) | (_, key!(home)) => self.view_scroll(isize::MIN),
+                    (Some('G'), _) | (_, key!(end)) => self.view_scroll(isize::MAX),
+                    (_, key!(ctrl - d)) => self.view_scroll(page / 2),
+                    (_, key!(ctrl - u)) => self.view_scroll(-page / 2),
                     _ => {}
                 }
             }
@@ -1322,6 +1336,8 @@ impl App {
             ViewBtn::Down => self.view_scroll(1),
             ViewBtn::PageUp => self.view_scroll(-page),
             ViewBtn::PageDown => self.view_scroll(page),
+            ViewBtn::Top => self.view_scroll(isize::MIN),
+            ViewBtn::End => self.view_scroll(isize::MAX),
             ViewBtn::Prev => self.view_step(false),
             ViewBtn::Next => self.view_step(true),
             ViewBtn::Open => {
@@ -1332,8 +1348,37 @@ impl App {
         }
     }
 
+    /// Reads a text file for the code layout the first time it's shown, and starts bat colouring
+    /// it on the side; takes the colours in once they're done.
+    fn pump_code(&mut self, path: &Path) {
+        if self.code_src.as_ref().is_none_or(|c| c.0 != path) {
+            let src = code::read(path, VIEW_MAX as usize);
+            self.code_src = Some((path.to_path_buf(), src.lines, src.status));
+            let (tx, rx) = mpsc::channel();
+            let p = path.to_path_buf();
+            thread::spawn(move || {
+                let coloured = code::colour(&p);
+                let _ = tx.send((p, coloured));
+            });
+            self.code_rx = Some(rx);
+        }
+        let Some(Ok((p, coloured))) = self.code_rx.as_ref().map(|rx| rx.try_recv()) else { return };
+        self.code_rx = None;
+        if let (Some(lines), Some(c)) = (coloured, self.code_src.as_mut().filter(|c| c.0 == p)) {
+            // bat drops a last empty line, and gives up on a file that isn't text; then keep plain
+            if lines.len() + 1 >= c.1.len() {
+                c.1 = lines;
+                self.view_lines = None;
+            }
+        }
+    }
+
     fn close_view(&mut self) {
         self.mode = Mode::Browse;
+        self.code_src = None;
+        self.code_rx = None;
+        self.view_info.clear();
+        self.view_hover_row = None;
         self.view_lines = None;
         self.view_back.clear();
         self.view_goto = None;
@@ -1419,6 +1464,7 @@ impl App {
                 MouseEventKind::Moved => {
                     self.view_btn_hover = button;
                     self.view_hover = link.map(|l| l.0);
+                    self.view_hover_row = self.doc_row(m.column, m.row);
                 }
                 MouseEventKind::ScrollDown if pic => self.view_step(true),
                 MouseEventKind::ScrollUp if pic => self.view_step(false),
@@ -1503,6 +1549,13 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The document's row at this cell of the viewer, if the cell is on its text.
+    fn doc_row(&self, col: u16, row: u16) -> Option<usize> {
+        let Mode::View { scroll, .. } = &self.mode else { return None };
+        let r = self.doc_rect;
+        (col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height).then(|| scroll + usize::from(row - r.y))
     }
 
     /// The link drawn at this cell of the viewer, if there is one.
@@ -1806,13 +1859,30 @@ impl App {
             };
             (info, vec![("← p previous", ViewBtn::Prev), ("→ n next", ViewBtn::Next), ("o opens it in an app", ViewBtn::Open), ("esc back", ViewBtn::Back)])
         } else {
-            let w = body.width.min(100);
-            let text = Rect { x: body.x + (body.width - w) / 2, width: w, ..body };
+            let md = is_markdown(&path);
+            // markdown is read like a page: centred, at most 100 wide so lines stay readable. Code
+            // sits at the left like in an editor, with a row of margin above and below.
+            let text = if md {
+                let w = body.width.min(100);
+                Rect { x: body.x + (body.width - w) / 2, width: w, ..body }
+            } else {
+                Rect { y: body.y + 1, height: body.height.saturating_sub(2).max(1), width: body.width.saturating_sub(1), ..body }
+            };
+            let rows = text.height as usize;
+            self.view_rows = rows;
+            let w = text.width;
+            if !md {
+                self.pump_code(&path);
+            }
             if self.view_lines.as_ref().is_none_or(|(p, lw, _)| *p != path || *lw != w) {
-                let page = if is_markdown(&path) {
+                let page = if md {
+                    self.view_info.clear();
                     self.markdown_with_pictures(&path, w)
                 } else {
-                    markdown::Page { lines: doc_lines(&path, w), ..Default::default() }
+                    let src = self.code_src.as_ref().map_or(&[][..], |c| &c.1[..]);
+                    let (lines, info) = code::layout(src, w);
+                    self.view_info = info;
+                    markdown::Page { lines, ..Default::default() }
                 };
                 let base = path.parent().unwrap_or(Path::new("/")).to_path_buf();
                 self.doc_pics = page.placed.into_iter().filter_map(|pl| picture_path(&pl.url, &base).map(|p| (pl, p))).collect();
@@ -1840,6 +1910,17 @@ impl App {
                     }
                 }
             }
+            // in code, the number of the line under the pointer is brighter
+            if let Some(hover) = self.view_hover_row.and_then(|r| self.view_info.get(r)).map(|r| r.src) {
+                let buf = f.buffer_mut();
+                for (i, r) in self.view_info.iter().enumerate().skip(scroll).take(rows) {
+                    if r.src == hover && !r.soft {
+                        for x in 0..r.start.saturating_sub(3).min(text.width) {
+                            buf[(text.x + x, text.y + (i - scroll) as u16)].set_fg(pal::TEXT);
+                        }
+                    }
+                }
+            }
             // a scrollbar at the right edge when it doesn't all fit: click or drag it
             self.scrollbar = None;
             if len > rows {
@@ -1848,15 +1929,26 @@ impl App {
                 let buf = f.buffer_mut();
                 for i in 0..rows {
                     let on = i >= from && i < from + size;
-                    let cell = &mut buf[(x, body.y + i as u16)];
+                    let cell = &mut buf[(x, text.y + i as u16)];
                     cell.set_symbol(if on { "┃" } else { "│" });
                     cell.set_style(Style::new().fg(if on || self.dragging { pal::DIR } else { pal::FAINT }));
                 }
-                self.scrollbar = Some((x, body.y, rows, len));
+                self.scrollbar = Some((x, text.y, rows, len));
             }
-            let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} line{}", if len == 1 { "" } else { "s" }) };
             let back = if self.view_back.is_empty() { "esc back" } else { "esc back a page" };
-            (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)])
+            if md {
+                let at = if len > rows { format!("{}–{} of {len} lines", scroll + 1, (scroll + rows).min(len)) } else { format!("{len} line{}", if len == 1 { "" } else { "s" }) };
+                (format!("{at}  ·  {size} "), vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)])
+            } else {
+                // lines of the file, not rows on screen, which wrapping makes more of
+                let n = self.code_src.as_ref().map_or(0, |c| c.1.len());
+                let first = self.view_info.get(scroll).map_or(0, |r| r.src) + 1;
+                let last = self.view_info.get((scroll + rows).min(len).saturating_sub(1)).map_or(0, |r| r.src) + 1;
+                let at = if len > rows { format!("lines {first}–{last} of {}", thousands(n)) } else { format!("{} line{}", thousands(n), if n == 1 { "" } else { "s" }) };
+                let what = self.code_src.as_ref().map_or(String::new(), |c| c.2.clone());
+                let keys = vec![("↑", ViewBtn::Up), ("↓", ViewBtn::Down), ("pgup", ViewBtn::PageUp), ("pgdn", ViewBtn::PageDown), ("g top", ViewBtn::Top), ("G end", ViewBtn::End), ("o opens it in an app", ViewBtn::Open), (back, ViewBtn::Back)];
+                (format!("{at}  ·  {what}  ·  {size} "), keys)
+            }
         };
         if let Mode::View { scroll: s, .. } = &mut self.mode {
             *s = scroll;
@@ -1879,7 +1971,7 @@ impl App {
         self.view_foot = foot.y;
         for (i, (label, b)) in keys.into_iter().enumerate() {
             if i > 0 {
-                let sep = if matches!(b, ViewBtn::Down | ViewBtn::PageDown) { " " } else { "  ·  " };
+                let sep = if matches!(b, ViewBtn::Down | ViewBtn::PageDown | ViewBtn::End) { " " } else { "  ·  " };
                 x += sep.width() as u16;
                 spans.push(sep.fg(pal::FAINT));
             }
@@ -2218,6 +2310,7 @@ impl App {
                     ("D", "to the trash, no questions"),
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
+                    ("", "g G top and end, ctrl d u half a page"),
                     ("", "o opens it in its app, esc back"),
                     ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),
@@ -2496,6 +2589,7 @@ mod pal {
     pub const LILAC: Color = Rgb(0xb7, 0x9f, 0xd9);
     pub const RED: Color = Rgb(0xe0, 0x6c, 0x6c);
     pub const SEL: Color = Rgb(0x22, 0x30, 0x25); // the selected row
+    pub const GUTTER: Color = Rgb(0x3a, 0x43, 0x3b); // the bar between line numbers and code
 }
 
 /// Launch animation, in ms: log lines, then the wordmark wipes in, holds, dissolves, and the
@@ -2986,26 +3080,6 @@ fn neighbour(flags: &[bool], from: usize, forward: bool) -> Option<usize> {
     }
 }
 
-/// A file laid out for the viewer, `width` wide: markdown the GitHub way, code coloured by bat,
-/// or plain numbered lines.
-fn doc_lines(p: &Path, width: u16) -> Vec<Line<'static>> {
-    let read = || fs::read(p).map(|b| String::from_utf8_lossy(&b[..b.len().min(VIEW_MAX as usize)]).into_owned());
-    if is_markdown(p) {
-        return markdown::render(&read().unwrap_or_default(), width as usize);
-    }
-    if let Some(lines) = preview::text_all(p, width) {
-        return lines;
-    }
-    match read() {
-        Ok(text) => text
-            .lines()
-            .enumerate()
-            .map(|(i, l)| Line::from(vec![format!("{:>4} ", i + 1).fg(pal::FAINT), l.replace('\t', "    ").fg(pal::TEXT)]))
-            .collect(),
-        Err(e) => vec![Line::from(format!("can't read it: {}", e.kind()).fg(pal::RED))],
-    }
-}
-
 fn tilde(p: &Path) -> String {
     let home = jump::home();
     match p.strip_prefix(&home) {
@@ -3147,7 +3221,7 @@ mod tests {
         assert!(viewable(&empty, 0));
         assert!(!viewable(&bin, 7));
         assert!(!viewable(&txt, VIEW_MAX + 1)); // too big to read here
-        assert_eq!(doc_lines(&md, 40).len(), 2); // the heading and the rule under it
+        assert_eq!(markdown::render(&fs::read_to_string(&md).unwrap(), 40).len(), 2); // the heading and the rule under it
         let _ = fs::remove_dir_all(&root);
     }
 
