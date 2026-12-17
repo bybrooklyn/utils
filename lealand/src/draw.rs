@@ -38,7 +38,7 @@ impl App {
         let left: Line;
         let rows = body.height as usize;
         match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::View { .. } => {
+            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::View { .. } | Mode::Filter => {
                 (left, right) = self.head();
                 if self.sel < self.scroll {
                     self.scroll = self.sel;
@@ -48,9 +48,10 @@ impl App {
                 }
                 self.rows = rows.max(1);
                 if self.entries.is_empty() {
-                    let say = match (&self.reading, &self.read_err) {
-                        (Some(_), _) => "   reading…".to_string(),
-                        (_, Some(e)) => format!("   can't read it: {e}"),
+                    let say = match (&self.reading, &self.read_err, &self.filter) {
+                        (Some(_), _, _) => "   reading…".to_string(),
+                        (_, Some(e), _) => format!("   can't read it: {e}"),
+                        (_, _, Some(f)) if !f.is_empty() && !self.all.is_empty() => format!("   nothing here has “{f}” in its name"),
                         _ => "   empty".to_string(),
                     };
                     lines.push(Line::from(say.fg(pal::DIM)));
@@ -198,6 +199,10 @@ impl App {
                     Line::from(format!("{} ", tilde(&self.dir)).fg(pal::DIM)),
                 )
             }
+            Mode::Filter => (
+                Line::from(vec!["   filter: ".fg(pal::AMBER), self.filter.clone().unwrap_or_default().bold(), "▏".into()]),
+                Line::from("enter opens  ·  tab keeps it  ·  esc clears it ".fg(pal::DIM)),
+            ),
             Mode::Confirm(paths) => {
                 let what = match &paths[..] {
                     [one] => one.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
@@ -334,6 +339,8 @@ impl App {
                     ("space", "mark, for yy dd D and rm"),
                     ("ctrl a", "mark everything here"),
                     ("ctrl z", "undo a trash, move, copy, rename"),
+                    ("ctrl s", "sort by name, size, date"),
+                    ("ctrl f", "show only names with…"),
                     ("enter", "read it, or see the picture"),
                     ("", "↑ ↓ space scroll, n p pictures"),
                     ("", "g G top and end, ctrl d u half a page"),
@@ -420,6 +427,7 @@ impl App {
             Mode::Cmd { .. } => "cd somewhere, or any shell command here  ·  tab completes  ·  ↑ ↓ earlier ones  ·  esc".to_string(),
             Mode::Pick { .. } => "enter opens and remembers  ·  tab just this once  ·  del forgets the app for this kind of file  ·  esc".to_string(),
             _ if self.menu.is_some() => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
+            Mode::Filter => "type part of a name  ·  ↑ ↓ pick  ·  enter opens  ·  tab keeps the filter  ·  esc clears it".to_string(),
             Mode::Help => "↑ ↓ scroll  ·  any other key closes  ·  chords in ~/.config/lealand/lealand.csv, settings in lealand.toml".to_string(),
             _ if !self.pending.is_empty() => return self.chord_hints(),
             _ if self.file_hints().is_some() => return Line::from(format!("    {}", self.file_hints().unwrap_or_default()).fg(pal::AMBER)),
@@ -499,7 +507,18 @@ impl App {
         if let Some((m, _)) = &self.msg {
             return Line::from(format!("{m} ").fg(pal::RED));
         }
-        Line::from("? help ".fg(pal::DIM))
+        // how the listing is narrowed and sorted, when it isn't the usual
+        let mut spans = Vec::new();
+        if let Some(f) = self.filter.as_ref().filter(|f| !f.is_empty()) {
+            spans.push(format!("only “{f}”  ·  ").fg(pal::AMBER));
+        }
+        match self.sort {
+            Sort::Size => spans.push("biggest first  ·  ".fg(pal::AMBER)),
+            Sort::Date => spans.push("newest first  ·  ".fg(pal::AMBER)),
+            Sort::Name => {}
+        }
+        spans.push("? help ".fg(pal::DIM));
+        Line::from(spans)
     }
 
     /// Widest name (with its link target) and widest flags in this folder, so columns sit right

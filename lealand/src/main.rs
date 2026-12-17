@@ -79,6 +79,25 @@ struct Chord {
     act: Action,
 }
 
+/// How the listing is sorted: by name (folders first, as read), by size (biggest first, folders
+/// by their totals), or by date (newest first).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+    Name,
+    Size,
+    Date,
+}
+
+impl Sort {
+    fn next(self) -> Sort {
+        match self {
+            Sort::Name => Sort::Size,
+            Sort::Size => Sort::Date,
+            Sort::Date => Sort::Name,
+        }
+    }
+}
+
 /// Where the cursor goes once a folder has been read.
 enum Select {
     Top,
@@ -96,6 +115,7 @@ enum Mode {
     Name { text: String, then: Option<String> },
     Cmd { text: String, back: usize },
     Confirm(Vec<PathBuf>), // trash these? y or n
+    Filter,                // typing what the listing's names have to contain
     View { path: PathBuf, scroll: usize }, // reading a file, or looking at a picture, fullscreen
     Rename { from: PathBuf, text: String },
 }
@@ -210,6 +230,10 @@ struct App {
     menu: Option<menu::Menu>, // the right-click menu, over whatever is showing
     frame: Rect,              // where ll drew last, in the terminal
     marked: Vec<PathBuf>,     // files marked with space, here
+    all: Vec<Entry>,          // the folder as it was read; `entries` is it sorted and filtered
+    sort: Sort,
+    filter: Option<String>,   // what the names shown have to contain
+    resort_at: Option<Instant>, // folder sizes came in while sorted by size
     register: Option<files::Register>, // what yy or dd left to paste
     undo: Vec<files::Undo>,   // what ctrl z can undo, newest last
     job: Option<files::Job>,  // a copy or move under way
@@ -510,6 +534,10 @@ impl App {
             menu: None,
             frame: Rect::default(),
             marked: Vec::new(),
+            all: Vec::new(),
+            sort: Sort::Name,
+            filter: None,
+            resort_at: None,
             register: None,
             undo: Vec::new(),
             job: None,
@@ -566,7 +594,7 @@ impl App {
             return self.intro_height();
         }
         let want = match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.entries.len().max(1),
+            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::Filter => self.entries.len().max(1),
             // only as much taller as the menu needs, so the listing doesn't jump about
             Mode::Help | Mode::View { .. } => 999, // as tall as the terminal
             Mode::Jump { .. } => self.entries.len().max(8),
@@ -631,6 +659,10 @@ impl App {
         self.animate();
         self.pump_web();
         self.pump_job();
+        if self.resort_at.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+            self.resort_at = None;
+            self.arrange(None);
+        }
         self.sel_edge();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
@@ -688,6 +720,37 @@ impl App {
         }
         match &mut self.mode {
             Mode::View { .. } => {} // view_key, above
+            Mode::Filter => {
+                let f = self.filter.get_or_insert_with(String::new);
+                match (ch, combo) {
+                    (Some(c), _) => {
+                        f.push(c);
+                        self.arrange(Some(Select::Top));
+                    }
+                    (_, key!(backspace)) => {
+                        f.pop();
+                        if f.is_empty() {
+                            self.filter = None;
+                            self.mode = Mode::Browse;
+                        }
+                        self.arrange(None);
+                    }
+                    (_, key!(up)) => self.step(-1),
+                    (_, key!(down)) => self.step(1),
+                    // tab keeps the filter and gives the keys back, for D, yy and the like
+                    (_, key!(tab)) => self.mode = Mode::Browse,
+                    (_, key!(enter) | key!(right)) => {
+                        self.mode = Mode::Browse;
+                        self.enter();
+                    }
+                    (_, key!(esc)) => {
+                        self.filter = None;
+                        self.mode = Mode::Browse;
+                        self.arrange(None);
+                    }
+                    _ => {}
+                }
+            }
             Mode::Help => match combo {
                 key!(down) => self.help_scroll += 1,
                 key!(up) => self.help_scroll = self.help_scroll.saturating_sub(1),
@@ -864,6 +927,11 @@ impl App {
                 (Some(' '), _) if self.pending.is_empty() => self.toggle_mark(),
                 (Some(c), _) => self.feed(c),
                 (_, key!(ctrl - z)) => self.undo_last(),
+                (_, key!(ctrl - s)) => self.cycle_sort(),
+                (_, key!(ctrl - f)) => {
+                    self.filter.get_or_insert_with(String::new);
+                    self.mode = Mode::Filter;
+                }
                 (_, key!(ctrl - a)) => self.mark_all(),
                 (_, key!(up)) => self.step(-1),
                 (_, key!(down)) => self.step(1),
@@ -891,6 +959,9 @@ impl App {
                 (_, key!(esc)) => {
                     if !self.pending.is_empty() {
                         self.pending.clear();
+                    } else if self.filter.is_some() {
+                        self.filter = None;
+                        self.arrange(None);
                     } else if !self.marked.is_empty() {
                         self.marked.clear();
                     } else if self.esc_at.take().is_some() {

@@ -23,6 +23,8 @@ pub(crate) enum Item {
     FolderWith,
     FolderPath,
     Refresh,
+    Sort(Sort),
+    Filter,
     Paste,
     MarkAll,
     Undo,
@@ -51,6 +53,10 @@ impl Item {
             Item::FolderWith => ('w', "open this folder with…"),
             Item::FolderPath => ('c', "copy this folder's path"),
             Item::Refresh => ('r', "read it again"),
+            Item::Sort(Sort::Name) => ('s', "sort by name"),
+            Item::Sort(Sort::Size) => ('s', "sort by size"),
+            Item::Sort(Sort::Date) => ('s', "sort by date"),
+            Item::Filter => ('f', "show only names with…"),
             Item::Paste => ('p', "paste here"),
             Item::MarkAll => ('a', "mark everything"),
             Item::Undo => ('u', "undo"),
@@ -88,12 +94,12 @@ pub(crate) fn row_items(dir: bool, viewable: bool, can_paste: bool) -> Vec<Item>
 }
 
 /// What the folder's menu offers, on the empty part of the listing.
-pub(crate) fn folder_items(can_paste: bool, can_undo: bool) -> Vec<Item> {
+pub(crate) fn folder_items(can_paste: bool, can_undo: bool, next_sort: Sort) -> Vec<Item> {
     let mut v = vec![Item::NewFolder];
     if can_paste {
         v.push(Item::Paste);
     }
-    v.push(Item::MarkAll);
+    v.extend([Item::Sort(next_sort), Item::Filter, Item::MarkAll]);
     if can_undo {
         v.push(Item::Undo);
     }
@@ -150,7 +156,7 @@ impl App {
                 self.open_menu(items, (m.column, m.row), path);
             }
             None => {
-                let items = folder_items(self.register.is_some(), !self.undo.is_empty());
+                let items = folder_items(self.register.is_some(), !self.undo.is_empty(), self.sort.next());
                 self.open_menu(items, (m.column, m.row), self.dir.clone());
             }
         }
@@ -229,6 +235,11 @@ impl App {
             Item::Cut => self.yank(self.targets_for(&path), true),
             Item::PasteInto | Item::Paste => self.paste(path),
             Item::MarkAll => self.mark_all(),
+            Item::Sort(s) => self.set_sort(s),
+            Item::Filter => {
+                self.filter.get_or_insert_with(String::new);
+                self.mode = Mode::Filter;
+            }
             Item::Undo => self.undo_last(),
             Item::NewFolder => self.act(Action::Mkdir(None)),
             Item::Refresh => self.refresh(),
@@ -276,12 +287,12 @@ mod tests {
         assert!(!row_items(false, false, true).contains(&Item::View));
         assert!(row_items(true, false, true).contains(&Item::PasteInto));
         assert!(!row_items(false, false, true).contains(&Item::PasteInto)); // only into a folder
-        assert!(!folder_items(false, false).contains(&Item::Paste));
+        assert!(!folder_items(false, false, Sort::Size).contains(&Item::Paste));
         assert!(doc_items(true, false).contains(&Item::CopyText));
         assert!(!doc_items(false, false).contains(&Item::CopyText));
         assert!(!doc_items(false, true).contains(&Item::SelectAll));
         // in every menu, each item's key is different, so a letter always means one thing
-        for items in [row_items(false, true, true), row_items(true, false, true), folder_items(true, true), doc_items(true, false)] {
+        for items in [row_items(false, true, true), row_items(true, false, true), folder_items(true, true, Sort::Size), doc_items(true, false)] {
             let keys: Vec<char> = items.iter().map(|i| i.label().0).collect();
             assert!(keys.iter().all(|k| keys.iter().filter(|o| *o == k).count() == 1), "{items:?}");
         }

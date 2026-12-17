@@ -18,6 +18,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[derive(Clone)]
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
