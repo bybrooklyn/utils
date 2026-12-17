@@ -239,7 +239,7 @@ struct App {
     sort: Sort,
     filter: Option<String>,   // what the names shown have to contain
     resort_at: Option<Instant>, // folder sizes came in while sorted by size
-    register: Option<files::Register>, // what yy or dd left to paste
+    register: Option<files::Register>, // what cc or xx left to paste
     undo: Vec<files::Undo>,   // what ctrl z can undo, newest last
     job: Option<files::Job>,  // a copy or move under way
     doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
@@ -745,7 +745,7 @@ impl App {
                     }
                     (_, key!(up)) => self.step(-1),
                     (_, key!(down)) => self.step(1),
-                    // tab keeps the filter and gives the keys back, for D, yy and the like
+                    // tab keeps the filter and gives the keys back, for D, cc and the like
                     (_, key!(tab)) => self.mode = Mode::Browse,
                     (_, key!(enter) | key!(right)) => {
                         self.mode = Mode::Browse;

@@ -85,9 +85,9 @@ pub const DEFAULT_CHORDS: [(&str, &str, &str); 14] = [
     ("mk", "mkdir", ""),
     ("mkcl", "mkdir-exit", "claude"),
     ("rm", "trash", ""),
-    ("yy", "copy", ""),
-    ("dd", "cut", ""),
-    ("pp", "paste", ""),
+    ("cc", "copy", ""),
+    ("xx", "cut", ""),
+    ("vv", "paste", ""),
     ("tt", "spawn", r#"ghostty +new-tab --working-directory="$PWD""#),
 ];
 
@@ -104,15 +104,15 @@ pub const DEFAULT_CHORDS: [(&str, &str, &str); 14] = [
     ("mk", "mkdir", ""),
     ("mkcl", "mkdir-exit", "claude"),
     ("rm", "trash", ""),
-    ("yy", "copy", ""),
-    ("dd", "cut", ""),
-    ("pp", "paste", ""),
+    ("cc", "copy", ""),
+    ("xx", "cut", ""),
+    ("vv", "paste", ""),
     ("tt", "spawn", r#"open -na Ghostty --args --working-directory="$PWD""#),
 ];
 
 /// Chords lealand gained after the first lealand.csvs were written: they're there even when
 /// lealand.csv doesn't have them, unless a row for the same keys says otherwise.
-pub const ADDED_CHORDS: [(&str, &str, &str); 3] = [("yy", "copy", ""), ("dd", "cut", ""), ("pp", "paste", "")];
+pub const ADDED_CHORDS: [(&str, &str, &str); 3] = [("cc", "copy", ""), ("xx", "cut", ""), ("vv", "paste", "")];
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hidden {

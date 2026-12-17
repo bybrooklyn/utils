@@ -336,7 +336,7 @@ impl App {
                     ("/", "jump to any folder"),
                     (":", "cd, or a shell command"),
                     ("D", "to the trash, no questions"),
-                    ("space", "mark, for yy dd D and rm"),
+                    ("space", "mark, for cc xx D and rm"),
                     ("ctrl a", "mark everything here"),
                     ("ctrl z", "undo a trash, move, copy, rename"),
                     ("ctrl s", "sort by name, size, date"),

@@ -222,7 +222,7 @@ pub fn clipped_files() -> Option<String> {
 
 use crate::{App, Select};
 
-/// Files copied (yy) or cut (dd), waiting to be pasted (pp), and the file list put on the
+/// Files copied (cc) or cut (xx), waiting to be pasted (vv), and the file list put on the
 /// desktop's clipboard for them, to tell whether something else has been copied since.
 pub struct Register {
     pub paths: Vec<PathBuf>,
@@ -287,7 +287,7 @@ impl App {
         }
     }
 
-    /// yy and dd: the marked files (or the one under the cursor) wait to be pasted, and go on
+    /// cc and xx: the marked files (or the one under the cursor) wait to be pasted, and go on
     /// the desktop's clipboard as files, for Dolphin and the like.
     pub(crate) fn yank(&mut self, paths: Vec<PathBuf>, cut: bool) {
         if paths.is_empty() {
@@ -299,12 +299,12 @@ impl App {
             [one] => one.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
             many => count(many.len()),
         };
-        self.flash(format!("{} {what}; pp pastes {}", if cut { "cut" } else { "copied" }, if cut { "it here, moving it" } else { "a copy" }));
+        self.flash(format!("{} {what}; vv pastes {}", if cut { "cut" } else { "copied" }, if cut { "it here, moving it" } else { "a copy" }));
         self.register = Some(Register { paths, cut, clip });
         self.marked.clear();
     }
 
-    /// pp: pastes into `dest` (the folder here, or one right-clicked). What lealand copied or cut
+    /// vv: pastes into `dest` (the folder here, or one right-clicked). What lealand copied or cut
     /// goes, unless files have been copied somewhere else since (in Dolphin, say): then those.
     pub(crate) fn paste(&mut self, dest: PathBuf) {
         if self.job.is_some() {
@@ -315,7 +315,7 @@ impl App {
             (Some(r), Some(c)) if c.replace("\r\n", "\n").trim() != r.clip.replace("\r\n", "\n").trim() => (parse_uri_list(&c), false),
             (Some(r), _) => (r.paths.clone(), r.cut),
             (None, Some(c)) => (parse_uri_list(&c), false),
-            (None, None) => return self.flash("nothing to paste: yy copies, dd cuts"),
+            (None, None) => return self.flash("nothing to paste: cc copies, xx cuts"),
         };
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| fs::symlink_metadata(p).is_ok()).collect();
         if paths.is_empty() {
@@ -453,14 +453,14 @@ impl App {
             });
         }
         if !self.marked.is_empty() {
-            return Some(format!("{} marked  ·  yy copies  ·  dd cuts  ·  D trashes  ·  esc lets go", self.marked.len()));
+            return Some(format!("{} marked  ·  cc copies  ·  xx cuts  ·  D trashes  ·  esc lets go", self.marked.len()));
         }
         let r = self.register.as_ref()?;
         let what = match &r.paths[..] {
             [one] => one.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
             many => count(many.len()),
         };
-        Some(format!("{what} {}  ·  pp pastes {}", if r.cut { "cut" } else { "copied" }, if r.cut { "it here" } else { "a copy here" }))
+        Some(format!("{what} {}  ·  vv pastes {}", if r.cut { "cut" } else { "copied" }, if r.cut { "it here" } else { "a copy here" }))
     }
 }
 
