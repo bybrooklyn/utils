@@ -1919,14 +1919,8 @@ impl App {
             let w = area.width * 11 / 20;
             (Rect { width: w, ..area }, Some(Rect { x: area.x + w, width: area.width - w, ..area }))
         } else {
-            // inline, the view is only as wide as its rows
-            let want = match self.mode {
-                Mode::Browse if !self.pending.is_empty() => (self.row_width() + 2).max(self.chord_hints().width() + 2),
-                Mode::Browse | Mode::Menu { .. } => (self.row_width() + 2).max(58),
-                Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.row_width().max(72),
-                _ => area.width as usize,
-            };
-            (Rect { width: (want as u16).min(area.width), ..area }, None)
+            // inline, the view takes the terminal's width; the rows still sit right after the names
+            (area, None)
         };
         let head = Rect { y: main.y + 1, height: 1, ..main };
         let rule = Rect { x: main.x + 2, y: main.y + 2, width: main.width.saturating_sub(4), height: 1 };
@@ -2313,7 +2307,7 @@ impl App {
                 let n = self.entries.len();
                 let mut v = Vec::new();
                 if let Some(e) = self.selected() {
-                    v.push(self.about(e));
+                    v.push(self.about(e, width));
                 }
                 v.push(format!("{n} item{}", if n == 1 { "" } else { "s" }));
                 if folders > 0 {
@@ -2340,8 +2334,8 @@ impl App {
     }
 
     /// The selected file's exact size, or the folder's total and how many files are in it.
-    fn about(&self, e: &Entry) -> String {
-        let name = fit(&format!("{}{}", e.name, if e.dir { "/" } else { "" }), 40).trim_end().to_string();
+    fn about(&self, e: &Entry, width: usize) -> String {
+        let name = fit(&format!("{}{}", e.name, if e.dir { "/" } else { "" }), (width / 2).max(40)).trim_end().to_string();
         let size = if e.dir {
             match self.sizes.get(&e.path) {
                 Some((Some((b, files)), _)) => format!("{}  ·  {} file{}", exact_size(*b), thousands(*files as usize), if *files == 1 { "" } else { "s" }),
@@ -2396,17 +2390,11 @@ impl App {
         for e in &self.entries {
             let link = e.link.as_ref().map_or(0, |t| 3 + t.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>());
             let slash = usize::from(e.dir);
-            w.0 = w.0.max((e.name.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + link + slash).min(40));
+            w.0 = w.0.max(e.name.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + link + slash);
             w.1 = w.1.max(e.flags.chars().count());
         }
         self.widths = Some(w);
         w
-    }
-
-    /// Columns besides the name: icon 3, size 9, date 11, git 2, flags after a space.
-    fn row_width(&mut self) -> usize {
-        let (n, f) = self.widths();
-        n + ROW_FIXED + f
     }
 
     fn row(&mut self, i: usize, name_w: usize) -> Line<'static> {

@@ -49,8 +49,8 @@ const DEFAULT_TOML: &str = r#"# lealand settings. ll wrote this the first time i
 [look]
 # the launch and quit animations (ll --disable-flag and ll --enable-flag set this)
 animations = true
-# how much of the terminal the inline view may take, in percent
-max_height = 75
+# how much of the terminal's height the inline view may take, in percent (it's as wide as the terminal)
+max_height = 90
 # dotfiles: "dim" (after everything else, greyed), "show" (mixed in) or "hide"
 hidden = "dim"
 
@@ -129,7 +129,11 @@ pub fn load() -> (Config, Option<String>) {
     if !csv_path().exists() {
         first_csv();
     }
-    let text = fs::read_to_string(toml_path()).unwrap_or_default();
+    let mut text = fs::read_to_string(toml_path()).unwrap_or_default();
+    if let Some(new) = migrate(&text) {
+        let _ = fs::write(toml_path(), &new);
+        text = new;
+    }
     let d: DocumentMut = match text.parse() {
         Ok(d) => d,
         Err(e) => {
@@ -162,13 +166,22 @@ pub fn load() -> (Config, Option<String>) {
         .unwrap_or_default();
     let config = Config {
         animations: look("animations").and_then(|v| v.as_bool()).unwrap_or(true),
-        max_height: look("max_height").and_then(|v| v.as_integer()).unwrap_or(75).clamp(10, 100) as u16,
+        max_height: look("max_height").and_then(|v| v.as_integer()).unwrap_or(90).clamp(10, 100) as u16,
         hidden,
         gap: Duration::from_millis(d.get("chords").and_then(|t| t.get("gap_ms")).and_then(|v| v.as_integer()).unwrap_or(1000).clamp(150, 5000) as u64),
         skip,
         openers,
     };
     (config, err)
+}
+
+/// Brings a lealand.toml written by an older lealand up to date, once: the inline view went from
+/// 75% of the terminal to 90%. Only the lines as lealand wrote them change; a value you set
+/// yourself (or a comment you edited) is left alone.
+fn migrate(text: &str) -> Option<String> {
+    const OLD: &str = "# how much of the terminal the inline view may take, in percent\nmax_height = 75\n";
+    const NEW: &str = "# how much of the terminal's height the inline view may take, in percent (it's as wide as the terminal)\nmax_height = 90\n";
+    text.contains(OLD).then(|| text.replacen(OLD, NEW, 1))
 }
 
 /// Writes lealand.toml, carrying over the old no-flag and apps files from before it existed.
@@ -285,9 +298,19 @@ mod tests {
     }
 
     #[test]
+    fn old_heights_move_up_once() {
+        let old = "[look]\n# how much of the terminal the inline view may take, in percent\nmax_height = 75\nhidden = \"dim\"\n";
+        let new = super::migrate(old).unwrap();
+        assert!(new.contains("max_height = 90") && new.contains("hidden = \"dim\""));
+        assert_eq!(super::migrate(&new), None); // once
+        // a height you set yourself stays
+        assert_eq!(super::migrate("[look]\n# how much of the terminal the inline view may take, in percent\nmax_height = 60\n"), None);
+    }
+
+    #[test]
     fn default_toml_parses() {
         let list = format!("[{}]", super::SKIP.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", "));
         let d: toml_edit::DocumentMut = super::DEFAULT_TOML.replace("SKIP_LIST", &list).parse().unwrap();
-        assert_eq!(d["look"]["max_height"].as_integer(), Some(75));
+        assert_eq!(d["look"]["max_height"].as_integer(), Some(90));
     }
 }
