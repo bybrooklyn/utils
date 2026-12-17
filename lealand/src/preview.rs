@@ -1,15 +1,122 @@
 //! The fullscreen preview: code coloured by bat, and pictures drawn with the kitty graphics
 //! protocol, which Ghostty speaks.
 
+use crate::{config::Hidden, pal};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
 };
 use std::{
     env, fs,
-    path::Path,
+    io::Read,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
 };
+
+/// A picture as PNG, with its width and height in pixels.
+pub type Png = (Vec<u8>, u32, u32);
+
+/// A preview made on the previewer's thread: the lines for the pane, and the picture when it is one.
+pub struct Made {
+    pub path: PathBuf,
+    pub width: u16,
+    pub lines: Vec<Line<'static>>,
+    pub image: Option<Png>,
+}
+
+/// Makes the fullscreen preview pane's contents on a thread of its own: a folder's listing, a
+/// file coloured by bat, markdown, or a picture converted by ImageMagick, none of which should
+/// hold up moving the cursor. Only the newest request is worked on.
+pub struct Previewer {
+    tx: mpsc::Sender<(PathBuf, usize, u16, Hidden)>,
+    pub rx: mpsc::Receiver<Made>,
+}
+
+impl Previewer {
+    pub fn new() -> Self {
+        let (tx, jobs) = mpsc::channel::<(PathBuf, usize, u16, Hidden)>();
+        let (done, rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(mut job) = jobs.recv() {
+                while let Ok(newer) = jobs.try_recv() {
+                    job = newer;
+                }
+                let (path, n, width, hidden) = job;
+                let (lines, image) = make(&path, n, width, hidden);
+                if done.send(Made { path, width, lines, image }).is_err() {
+                    return;
+                }
+            }
+        });
+        Previewer { tx, rx }
+    }
+
+    /// Asks for `path`'s preview, `n` rows of `width` columns.
+    pub fn ask(&self, path: &Path, n: usize, width: u16, hidden: Hidden) {
+        let _ = self.tx.send((path.to_path_buf(), n, width, hidden));
+    }
+}
+
+fn make(path: &Path, n: usize, width: u16, hidden: Hidden) -> (Vec<Line<'static>>, Option<Png>) {
+    if path.is_dir() {
+        let lines = match crate::scan::read(path, hidden) {
+            Ok(v) if v.is_empty() => vec![Line::from(" empty".fg(pal::DIM))],
+            Ok(v) => v
+                .iter()
+                .take(n)
+                .map(|c| {
+                    let s = if c.hidden { Style::new().fg(pal::FAINT) } else if c.dir { Style::new().fg(pal::DIR) } else { Style::new().fg(pal::TEXT) };
+                    let slash = if c.dir { "/" } else { "" };
+                    let icon = crate::icons::icon(&c.name, c.dir, c.link.is_some(), c.exec, false);
+                    Line::from(Span::styled(format!(" {icon} {}{slash}", c.name), s))
+                })
+                .collect(),
+            Err(e) => vec![Line::from(format!(" {}", e.kind()).fg(pal::RED))],
+        };
+        return (lines, None);
+    }
+    if crate::is_markdown(path) {
+        let text = fs::read(path).map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned()).unwrap_or_default();
+        let lines = crate::markdown::render(&text, width.saturating_sub(1) as usize)
+            .into_iter()
+            .take(n)
+            .map(|l| {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(l.spans);
+                Line::from(spans).style(l.style)
+            })
+            .collect();
+        return (lines, None);
+    }
+    if is_image(path) {
+        return match png(path) {
+            Some((png, w, h)) => {
+                let say = if can_draw_images() { String::new() } else { format!(" a picture, {w} × {h}") };
+                (vec![Line::from(say.fg(pal::DIM))], Some((png, w, h)))
+            }
+            None => (vec![Line::from(" a picture ImageMagick couldn't read".fg(pal::DIM))], None),
+        };
+    }
+    let mut buf = vec![0; 64 * 1024];
+    let got = fs::File::open(path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
+    buf.truncate(got);
+    if buf.contains(&0) {
+        let size = fs::metadata(path).map_or(0, |m| m.len());
+        return (vec![Line::from(format!(" binary, {}", crate::human(size)).fg(pal::DIM))], None);
+    }
+    if let Some(lines) = text(path, n, width) {
+        return (lines, None);
+    }
+    let lines = String::from_utf8_lossy(&buf)
+        .lines()
+        .take(n)
+        .enumerate()
+        .map(|(i, l)| Line::from(vec![format!(" {:>3} ", i + 1).fg(pal::FAINT), l.replace('\t', "    ").fg(pal::TEXT)]))
+        .collect();
+    (lines, None)
+}
 
 /// A file's first `n` lines, coloured by bat when it's there.
 pub fn text(path: &Path, n: usize, width: u16) -> Option<Vec<Line<'static>>> {

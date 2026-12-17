@@ -9,6 +9,7 @@ mod logo;
 mod markdown;
 mod platform;
 mod preview;
+mod scan;
 mod sysinfo;
 
 use crokey::{KeyCombination, key};
@@ -26,15 +27,15 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use scan::Entry;
 use std::{
-    cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fs::{self, File},
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{fs::MetadataExt, process::CommandExt},
+        unix::process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -66,17 +67,13 @@ struct Chord {
     act: Action,
 }
 
-struct Entry {
-    name: String,
-    path: PathBuf,
-    dir: bool,
-    hidden: bool,
-    size: u64,
-    mtime: Option<SystemTime>,
-    mode: u32,
-    uid: u32,
-    link: Option<String>,
-    exec: bool, // a real program: a binary or a #! script with its exec bit set, not just any file with the bit
+/// Where the cursor goes once a folder has been read.
+enum Select {
+    Top,
+    Name(String),
+    Path(PathBuf),
+    Index(usize),
+    Keep(String, usize), // this name, or this row if it has gone
 }
 
 enum Mode {
@@ -130,8 +127,8 @@ impl Item {
     }
 }
 
-/// A finished folder walk: the move it was started in, the folder, and its bytes and files.
-type SizeDone = (usize, PathBuf, Option<(u64, u64)>);
+/// How long a folder's total is trusted before it's added up again.
+const SIZE_FRESH: Duration = Duration::from_secs(300);
 
 struct App {
     dir: PathBuf,
@@ -151,9 +148,14 @@ struct App {
     toggle_full: bool,
     git: HashMap<String, char>,
     git_rx: Option<mpsc::Receiver<(PathBuf, HashMap<String, char>)>>,
-    counts: HashMap<PathBuf, Option<usize>>,
+    lister: scan::Lister,
+    reading: Option<(u64, Select)>, // a folder being read, and where the cursor goes when it's in
+    read_err: Option<String>,       // why the folder you're in couldn't be read
+    counts: HashMap<PathBuf, Option<usize>>, // items in each folder, None when it can't be read
     widths: Option<(usize, usize)>,
-    preview: Option<(PathBuf, Vec<Line<'static>>)>,
+    previewer: preview::Previewer,
+    previews: (u16, HashMap<PathBuf, Vec<Line<'static>>>, std::collections::VecDeque<PathBuf>), // made for this width, newest last
+    preview_want: Option<(PathBuf, Instant, bool)>, // the file under the cursor, since when, and whether it's been asked for
     image: Option<(PathBuf, Vec<u8>, u32, u32)>,
     image_area: Rect,
     shown_image: Option<(PathBuf, Rect)>,
@@ -178,16 +180,11 @@ struct App {
     next_id: u32,
     doc_rect: Rect, // where the markdown's text is drawn
     shown_doc: Option<(PathBuf, usize, Rect)>, // what the markdown's pictures were last placed for
-    sizes: HashMap<PathBuf, Option<(u64, u64)>>, // folder totals: bytes and files, None while counting
-    sizes_rx: mpsc::Receiver<SizeDone>,
-    sizes_tx: mpsc::Sender<SizeDone>,
-    size_queue: std::collections::VecDeque<PathBuf>, // folders waiting for a worker, top row first
-    size_running: usize,
-    size_gen: Arc<std::sync::atomic::AtomicUsize>, // bumped on every move, so walks of a folder you left stop
+    sizes: HashMap<PathBuf, (Option<(u64, u64)>, Instant)>, // folder totals (bytes and files, None for /proc and such) and when they were found
+    walker: scan::Sizes,
+    walking: HashSet<PathBuf>, // folders being added up
     msg: Option<(String, Instant)>,
     index: Arc<jump::Index>,
-    uid: u32,
-    users: HashMap<u32, String>,
     tty_cmd: Option<Command>,
     tty_wait: bool,
     cfg: config::Config,
@@ -370,7 +367,12 @@ fn run(app: &mut App) -> io::Result<()> {
         term.draw(|f| app.draw(f))?;
         app.place_image()?;
         app.place_doc_images()?;
-        let wait = if app.busy() { Duration::from_millis(30) } else { Duration::from_secs(1) };
+        // animations want every frame; things finishing in the background can wait a little
+        let wait = match (app.busy(), app.only_waiting()) {
+            (true, false) => Duration::from_millis(30),
+            (true, true) => Duration::from_millis(80),
+            _ => Duration::from_secs(1),
+        };
         if event::poll(wait)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -407,7 +409,6 @@ impl App {
         let (cfg, cfg_err) = config::load();
         let (chords, err) = load_chords();
         let err = cfg_err.or(err);
-        let (sizes_tx, sizes_rx) = mpsc::channel();
         let mut app = App {
             entries: Vec::new(),
             dir: dir.clone(),
@@ -426,9 +427,14 @@ impl App {
             toggle_full: false,
             git: HashMap::new(),
             git_rx: None,
+            lister: scan::Lister::new(),
+            reading: None,
+            read_err: None,
             counts: HashMap::new(),
             widths: None,
-            preview: None,
+            previewer: preview::Previewer::new(),
+            previews: (0, HashMap::new(), Default::default()),
+            preview_want: None,
             image: None,
             image_area: Rect::default(),
             shown_image: None,
@@ -454,15 +460,10 @@ impl App {
             doc_rect: Rect::default(),
             shown_doc: None,
             sizes: HashMap::new(),
-            sizes_rx,
-            sizes_tx,
-            size_queue: Default::default(),
-            size_running: 0,
-            size_gen: Arc::default(),
+            walker: scan::Sizes::new(),
+            walking: HashSet::new(),
             msg: err.map(|e| (e, Instant::now())),
             index: jump::start(cfg.skip.clone()),
-            uid: unsafe { libc::getuid() },
-            users: HashMap::new(),
             tty_cmd: None,
             tty_wait: false,
             cfg,
@@ -481,7 +482,7 @@ impl App {
             answer: None,
         };
         app.animate = app.cfg.animations;
-        app.entries = app.listing(&dir).unwrap_or_default();
+        app.load(dir.clone(), Select::Top);
         app.git_rx = Some(git_status(dir));
         let (cols, rows) = terminal::size().unwrap_or((0, 0));
         if app.animate && cols as usize >= logo::LOGO.iter().map(|r| r.len()).max().unwrap_or(0) + 2 && rows >= app.intro_height() + 2 {
@@ -523,46 +524,52 @@ impl App {
             || self.esc_at.is_some()
             || self.msg.is_some()
             || self.git_rx.is_some()
-            || self.size_running > 0
+            || self.reading.is_some()
+            || !self.walking.is_empty()
+            || self.preview_want.as_ref().is_some_and(|w| self.full && !self.previews.1.contains_key(&w.0))
             || matches!(self.mode, Mode::Jump { .. })
     }
 
-    /// A folder's total size and file count, worked out in the background; None until known.
+    /// Only waiting on something in the background, so the screen needn't be drawn as often.
+    fn only_waiting(&self) -> bool {
+        self.intro.is_none() && self.outro.is_none() && self.cascade.is_none() && self.pending.is_empty() && self.esc_at.is_none() && !matches!(self.mode, Mode::Jump { .. })
+    }
+
+    /// A folder's total size and file count, added up in the background; None until known.
+    /// A total older than a few minutes still shows while it's added up again.
     fn folder_size(&mut self, path: &Path) -> Option<(u64, u64)> {
-        self.pump_sizes();
-        if let Some(n) = self.sizes.get(path) {
-            return *n;
+        let (known, fresh) = match self.sizes.get(path) {
+            Some((t, at)) => (*t, at.elapsed() < SIZE_FRESH),
+            None => (None, false),
+        };
+        // a walk of the folder it's in brings its total too
+        let covered = path.parent().is_some_and(|p| self.walking.contains(p));
+        if !fresh && !covered && self.walking.insert(path.to_path_buf()) {
+            self.walker.walk(path);
         }
-        self.sizes.insert(path.to_path_buf(), None);
-        self.size_queue.push_back(path.to_path_buf());
-        self.pump_sizes();
-        None
+        known
     }
 
-    /// The folder totals already worked out, to carry over when the listing is read again.
-    fn known_sizes(&self) -> Vec<(PathBuf, Option<(u64, u64)>)> {
-        self.sizes.iter().filter(|(_, n)| n.is_some()).map(|(p, n)| (p.clone(), *n)).collect()
-    }
-
-    /// Takes in finished walks and starts queued ones, four at a time.
+    /// Takes in what the walks found.
     fn pump_sizes(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let now = self.size_gen.load(Relaxed);
-        while let Ok((generation, p, n)) = self.sizes_rx.try_recv() {
-            if generation == now {
-                self.size_running -= 1;
-                if let Some(n) = n {
-                    self.sizes.insert(p, Some(n));
+        while let Ok(m) = self.walker.rx.try_recv() {
+            match m {
+                scan::Size::Count(p, n) => {
+                    self.counts.insert(p, n);
+                }
+                scan::Size::Total(p, t) => {
+                    self.walking.remove(&p);
+                    self.sizes.insert(p, (t, Instant::now()));
                 }
             }
         }
-        while self.size_running < 4 && let Some(p) = self.size_queue.pop_front() {
-            self.size_running += 1;
-            let (tx, gen_now) = (self.sizes_tx.clone(), self.size_gen.clone());
-            thread::spawn(move || {
-                let n = tree_size(&p, || gen_now.load(Relaxed) != now);
-                let _ = tx.send((now, p, n));
-            });
+    }
+
+    /// Forgets what's known about a path and everything above it, after it changed.
+    fn forget_size(&mut self, path: &Path) {
+        for p in path.ancestors() {
+            self.sizes.remove(p);
+            self.counts.remove(p);
         }
     }
 
@@ -685,6 +692,9 @@ impl App {
         if self.msg.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(3)) {
             self.msg = None;
         }
+        self.pump_sizes();
+        self.pump_listing();
+        self.pump_previews();
         if let Some(rx) = &self.git_rx {
             match rx.try_recv() {
                 Ok((dir, map)) if dir == self.dir => {
@@ -716,49 +726,130 @@ impl App {
         self.entries.get(self.sel)
     }
 
-    /// A folder's entries, with dotfiles dimmed, mixed in or left out as lealand.toml says.
-    fn listing(&self, dir: &Path) -> io::Result<Vec<Entry>> {
-        let mut v = read_entries(dir)?;
-        match self.cfg.hidden {
-            config::Hidden::Dim => {}
-            config::Hidden::Hide => v.retain(|e| !e.hidden),
-            config::Hidden::Show => v.sort_by(|a, b| (!a.dir).cmp(&!b.dir).then_with(|| natural(a.name.trim_start_matches('.'), b.name.trim_start_matches('.')))),
-        }
-        Ok(v)
-    }
-
     /// Reads the folder again (after a command may have changed it), keeping the cursor's file.
+    /// What it held may have changed size too.
     fn refresh(&mut self) {
-        let name = self.selected().map(|e| e.name.clone());
-        let (dir, back) = (self.dir.clone(), self.back.clone());
-        self.go(dir, name, false);
-        self.back = back;
+        let dir = self.dir.clone();
+        self.sizes.retain(|p, _| !p.starts_with(&dir));
+        self.counts.retain(|p, _| !p.starts_with(&dir));
+        self.forget_size(&dir);
+        self.previews.1.clear();
+        self.reload(self.selected().map_or(Select::Top, |e| Select::Keep(e.name.clone(), self.sel)));
     }
 
+    /// Reads the folder you're in again, keeping its rows on screen until the new ones are in.
+    fn reload(&mut self, select: Select) {
+        let dir = self.dir.clone();
+        self.load(dir, select);
+        self.git_rx = Some(git_status(self.dir.clone()));
+    }
+
+    /// Goes into a folder, with the cursor on `select` (a name in it) or the top.
     fn go(&mut self, dir: PathBuf, select: Option<String>, remember: bool) {
-        let entries = match self.listing(&dir) {
-            Ok(e) => e,
-            Err(e) => return self.flash(format!("can't open {}: {}", tilde(&dir), e.kind())),
-        };
-        if remember && dir != self.dir {
-            self.back.push(std::mem::replace(&mut self.dir, dir.clone()));
+        self.go_to(dir, select.map_or(Select::Top, Select::Name), remember);
+    }
+
+    /// Goes into a folder. It's read on the lister's thread: a quick one is in before the next
+    /// frame, and a slow one shows `reading…` while keys still work.
+    fn go_to(&mut self, dir: PathBuf, select: Select, remember: bool) {
+        if dir == self.dir {
+            return self.reload(select);
+        }
+        let id = self.lister.ask(&dir, self.cfg.hidden);
+        let quick = self.lister.answer(id, Duration::from_millis(40));
+        if let Some(Err(e)) = quick.as_ref().map(|l| &l.entries) {
+            return self.flash(format!("can't open {}: {}", tilde(&dir), e.kind()));
+        }
+        if remember {
+            self.back.push(self.dir.clone());
             self.fwd.clear(); // a new way forward forgets the old one, like a browser
         }
         self.dir = dir.clone();
         self.hover = None; // the crumbs moved under the pointer
-        self.sel = select.and_then(|n| entries.iter().position(|e| e.name == n)).unwrap_or(0);
-        self.entries = entries;
         self.scroll = 0;
         self.git.clear();
-        self.counts.clear();
-        self.widths = None;
-        // walks of the folder you left stop; their results are dropped
-        self.size_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.sizes.clear();
-        self.size_queue.clear();
-        self.size_running = 0;
+        self.read_err = None;
+        // walks of folders that don't show here any more stop; one of this folder (started from
+        // the folder above) is kept, since it brings the totals of everything in here
+        let here = self.dir.clone();
+        let keep = |r: &Path| r == here || r.parent() == Some(here.as_path());
+        self.walker.stop(keep);
+        self.walking.retain(|r| keep(r));
         self.git_rx = Some(git_status(dir.clone()));
         jump::record(&dir);
+        match quick {
+            Some(l) => self.land(l.entries.unwrap_or_default(), select),
+            None => {
+                self.entries.clear();
+                self.sel = 0;
+                self.widths = None;
+                self.reading = Some((id, select));
+            }
+        }
+    }
+
+    /// Asks for this folder's entries and takes them if they come quickly, or else when they do.
+    fn load(&mut self, dir: PathBuf, select: Select) {
+        let id = self.lister.ask(&dir, self.cfg.hidden);
+        match self.lister.answer(id, Duration::from_millis(40)) {
+            Some(l) => match l.entries {
+                Ok(v) => self.land(v, select),
+                Err(e) => self.read_err = Some(e.kind().to_string()),
+            },
+            None => self.reading = Some((id, select)),
+        }
+    }
+
+    /// The folder's entries are in: show them, with the cursor where it was asked to go.
+    fn land(&mut self, entries: Vec<Entry>, select: Select) {
+        let last = entries.len().saturating_sub(1);
+        self.sel = match select {
+            Select::Top => 0,
+            Select::Name(n) => entries.iter().position(|e| e.name == n).unwrap_or(0),
+            Select::Path(p) => entries.iter().position(|e| e.path == p).unwrap_or(0),
+            Select::Index(i) => i.min(last),
+            Select::Keep(n, i) => entries.iter().position(|e| e.name == n).unwrap_or(i.min(last)),
+        };
+        self.entries = entries;
+        self.reading = None;
+        self.read_err = None;
+        self.widths = None;
+    }
+
+    /// A folder that took a while to read has come in.
+    fn pump_listing(&mut self) {
+        let Some((id, _)) = &self.reading else { return };
+        let Some(l) = self.lister.answer(*id, Duration::ZERO) else { return };
+        let select = self.reading.take().map_or(Select::Top, |r| r.1);
+        if l.dir != self.dir {
+            return;
+        }
+        match l.entries {
+            Ok(v) => self.land(v, select),
+            Err(e) => self.read_err = Some(e.kind().to_string()),
+        }
+    }
+
+    /// The fullscreen preview pane's contents that have been made since the last frame.
+    fn pump_previews(&mut self) {
+        while let Ok(m) = self.previewer.rx.try_recv() {
+            if m.width != self.previews.0 {
+                continue;
+            }
+            if let Some(img) = m.image {
+                self.image = Some((m.path.clone(), img.0, img.1, img.2));
+            }
+            // the newest 32 are kept (a picture's only while it's the one in self.image)
+            let (_, cache, order) = &mut self.previews;
+            cache.insert(m.path.clone(), m.lines);
+            order.retain(|p| *p != m.path);
+            order.push_back(m.path);
+            while order.len() > 32 {
+                if let Some(old) = order.pop_front() {
+                    cache.remove(&old);
+                }
+            }
+        }
     }
 
     /// Back to where you were (backspace, or the mouse's back button). The cursor lands on the
@@ -766,9 +857,8 @@ impl App {
     fn go_back(&mut self) {
         let Some(prev) = pop_live(&mut self.back, &self.dir) else { return };
         let here = self.dir.clone();
-        self.go(prev, None, false);
+        self.go_to(prev, Select::Path(here.clone()), false);
         if self.dir != here {
-            self.sel_child(&here);
             self.fwd.push(here);
         }
     }
@@ -777,17 +867,9 @@ impl App {
     fn go_forward(&mut self) {
         let Some(next) = pop_live(&mut self.fwd, &self.dir) else { return };
         let here = self.dir.clone();
-        self.go(next, None, false);
+        self.go_to(next, Select::Path(here.clone()), false);
         if self.dir != here {
-            self.sel_child(&here);
             self.back.push(here);
-        }
-    }
-
-    /// Puts the cursor on `p` if it is in this folder.
-    fn sel_child(&mut self, p: &Path) {
-        if let Some(i) = self.entries.iter().position(|e| e.path == p) {
-            self.sel = i;
         }
     }
 
@@ -1131,10 +1213,15 @@ impl App {
         if let Err(e) = fs::rename(from, &dest) {
             return self.flash(format!("couldn't rename it: {}", e.kind()));
         }
-        let (back, sizes) = (self.back.clone(), self.known_sizes());
-        self.go(self.dir.clone(), Some(to.to_string()), false);
-        self.back = back;
-        self.sizes.extend(sizes);
+        // its total carries over to the new name
+        if let Some(t) = self.sizes.remove(from) {
+            self.sizes.insert(dest.clone(), t);
+        }
+        if let Some(n) = self.counts.remove(from) {
+            self.counts.insert(dest, n);
+        }
+        self.previews.1.remove(from);
+        self.reload(Select::Name(to.to_string()));
     }
 
     /// Puts the full path on the clipboard.
@@ -1586,8 +1673,9 @@ impl App {
                 self.done = true;
             }
             None => {
-                let first = name.split('/').next().map(String::from);
-                self.go(self.dir.clone(), first, false);
+                let first = name.split('/').next().unwrap_or(name).to_string();
+                self.forget_size(&self.dir.clone());
+                self.reload(Select::Name(first));
             }
         }
     }
@@ -1598,12 +1686,10 @@ impl App {
             self.flash(format!("couldn't trash it: {why}"));
             return false;
         }
-        let (sel, back, sizes) = (self.sel, self.back.clone(), self.known_sizes());
-        self.go(self.dir.clone(), None, false);
-        self.back = back;
-        self.sizes.extend(sizes);
-        self.sizes.remove(&path);
-        self.sel = sel.min(self.entries.len().saturating_sub(1));
+        self.forget_size(&path);
+        self.sizes.retain(|p, _| !p.starts_with(&path));
+        self.previews.1.remove(&path);
+        self.reload(Select::Index(self.sel));
         true
     }
 
@@ -1646,56 +1732,10 @@ impl App {
         }
     }
 
-    fn user(&mut self, uid: u32) -> String {
-        self.users
-            .entry(uid)
-            .or_insert_with(|| unsafe {
-                let pw = libc::getpwuid(uid);
-                if pw.is_null() {
-                    uid.to_string()
-                } else {
-                    std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
-                }
-            })
-            .clone()
-    }
-
-    /// The column that only says something when a file is unusual.
-    fn flags(&mut self, i: usize) -> String {
-        let (uid, mode, exec, broken) = {
-            let e = &self.entries[i];
-            (e.uid, e.mode, e.exec, e.link.is_some() && !e.path.exists())
-        };
-        let mut f = Vec::new();
-        if broken {
-            f.push("broken link".to_string());
-        }
-        // judged against the folder: in /usr/bin everything is root's and read-only, so nothing is
-        let (dir_uid, dir_writable) = fs::metadata(&self.dir).map_or((self.uid, true), |m| {
-            (m.uid(), if m.uid() == self.uid { m.mode() & 0o200 != 0 } else { m.mode() & 0o002 != 0 })
-        });
-        if uid != self.uid && uid != dir_uid {
-            f.push(self.user(uid));
-        }
-        if exec {
-            f.push("exec".into());
-        }
-        if uid == self.uid && mode & 0o077 == 0 {
-            f.push("private".into());
-        }
-        let writable = if uid == self.uid { mode & 0o200 != 0 } else { mode & 0o002 != 0 };
-        if !writable && dir_writable && self.uid != 0 {
-            f.push("read-only".into());
-        }
-        if mode & 0o002 != 0 && mode & 0o1000 == 0 && mode & 0o170000 != 0o120000 {
-            f.push("world-writable".into());
-        }
-        f.join(", ")
-    }
-
-    fn count(&mut self, p: &Path) -> String {
-        let n = *self.counts.entry(p.to_path_buf()).or_insert_with(|| fs::read_dir(p).ok().map(|r| r.count()));
-        match n {
+    /// How many things are in a folder, as the walk that adds it up found; … until then.
+    fn count(&self, p: &Path) -> String {
+        let Some(n) = self.counts.get(p) else { return "…".into() };
+        match *n {
             None => "-".into(),
             Some(0) => "empty".into(),
             Some(1) => "1 item".into(),
@@ -1895,7 +1935,12 @@ impl App {
                 }
                 self.rows = rows.max(1);
                 if self.entries.is_empty() {
-                    lines.push(Line::from("   empty".fg(pal::DIM)));
+                    let say = match (&self.reading, &self.read_err) {
+                        (Some(_), _) => "   reading…".to_string(),
+                        (_, Some(e)) => format!("   can't read it: {e}"),
+                        _ => "   empty".to_string(),
+                    };
+                    lines.push(Line::from(say.fg(pal::DIM)));
                 }
                 let (names, flags) = self.widths();
                 let name_w = names.min((body.width as usize).saturating_sub(ROW_FIXED + flags)).max(8);
@@ -2282,8 +2327,9 @@ impl App {
         let name = fit(&format!("{}{}", e.name, if e.dir { "/" } else { "" }), 40).trim_end().to_string();
         let size = if e.dir {
             match self.sizes.get(&e.path) {
-                Some(Some((b, files))) => format!("{}  ·  {} file{}", exact_size(*b), thousands(*files as usize), if *files == 1 { "" } else { "s" }),
-                _ => "counting…".into(),
+                Some((Some((b, files)), _)) => format!("{}  ·  {} file{}", exact_size(*b), thousands(*files as usize), if *files == 1 { "" } else { "s" }),
+                Some((None, _)) => "no real size".into(),
+                None => "counting…".into(),
             }
         } else {
             exact_size(e.size)
@@ -2330,12 +2376,11 @@ impl App {
             return w;
         }
         let mut w = (0, 0);
-        for i in 0..self.entries.len() {
-            let e = &self.entries[i];
+        for e in &self.entries {
             let link = e.link.as_ref().map_or(0, |t| 3 + t.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>());
             let slash = usize::from(e.dir);
             w.0 = w.0.max((e.name.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>() + link + slash).min(40));
-            w.1 = w.1.max(self.flags(i).chars().count());
+            w.1 = w.1.max(e.flags.chars().count());
         }
         self.widths = Some(w);
         w
@@ -2348,7 +2393,7 @@ impl App {
     }
 
     fn row(&mut self, i: usize, name_w: usize) -> Line<'static> {
-        let flags = self.flags(i);
+        let flags = self.entries[i].flags.clone();
         let size = {
             let e = &self.entries[i];
             if e.dir {
@@ -2407,62 +2452,28 @@ impl App {
         l
     }
 
+    /// The fullscreen preview pane: made on the previewer's thread once the cursor has rested on
+    /// something for a moment, and kept for when it comes back.
     fn preview_lines(&mut self, n: usize, width: u16) -> Vec<Line<'static>> {
-        let Some(e) = self.selected() else { return Vec::new() };
-        let path = e.path.clone();
-        if let Some((p, lines)) = &self.preview
-            && *p == path {
-                return lines.clone();
-            }
-        let lines: Vec<Line<'static>> = if e.dir {
-            match read_entries(&path) {
-                Ok(v) if v.is_empty() => vec![Line::from(" empty".fg(pal::DIM))],
-                Ok(v) => v
-                    .iter()
-                    .take(n)
-                    .map(|c| {
-                        let s = if c.hidden { Style::new().fg(pal::FAINT) } else if c.dir { Style::new().fg(pal::DIR) } else { Style::new().fg(pal::TEXT) };
-                        let slash = if c.dir { "/" } else { "" };
-                        Line::from(Span::styled(format!(" {} {}{slash}", icon(c), c.name), s))
-                    })
-                    .collect(),
-                Err(e) => vec![Line::from(format!(" {}", e.kind()).fg(pal::RED))],
-            }
-        } else if is_markdown(&path) {
-            let text = fs::read(&path).map(|b| String::from_utf8_lossy(&b[..b.len().min(512 * 1024)]).into_owned()).unwrap_or_default();
-            markdown::render(&text, width.saturating_sub(1) as usize).into_iter().take(n).map(|l| {
-                let mut spans = vec![Span::raw(" ")];
-                spans.extend(l.spans);
-                Line::from(spans).style(l.style)
-            }).collect()
-        } else if preview::is_image(&path) {
-            match preview::png(&path) {
-                Some((png, w, h)) => {
-                    let say = if preview::can_draw_images() { String::new() } else { format!(" a picture, {w} × {h}") };
-                    self.image = Some((path.clone(), png, w, h));
-                    vec![Line::from(say.fg(pal::DIM))]
+        let Some(path) = self.selected().map(|e| e.path.clone()) else { return Vec::new() };
+        if self.previews.0 != width {
+            self.previews = (width, HashMap::new(), Default::default());
+        }
+        let picture = preview::is_image(&path);
+        let have = self.previews.1.get(&path).filter(|_| !picture || self.image.as_ref().is_some_and(|i| i.0 == path));
+        if let Some(lines) = have {
+            return lines.clone();
+        }
+        match &mut self.preview_want {
+            Some((p, at, asked)) if *p == path => {
+                if !*asked && at.elapsed() >= Duration::from_millis(60) {
+                    *asked = true;
+                    self.previewer.ask(&path, n, width, self.cfg.hidden);
                 }
-                None => vec![Line::from(" a picture ImageMagick couldn't read".fg(pal::DIM))],
             }
-        } else {
-            let mut buf = vec![0; 64 * 1024];
-            let got = File::open(&path).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
-            buf.truncate(got);
-            if let Some(lines) = (!buf.contains(&0)).then(|| preview::text(&path, n, width)).flatten() {
-                lines
-            } else if buf.contains(&0) {
-                vec![Line::from(format!(" binary, {}", human(e.size)).fg(pal::DIM))]
-            } else {
-                String::from_utf8_lossy(&buf)
-                    .lines()
-                    .take(n)
-                    .enumerate()
-                    .map(|(i, l)| Line::from(vec![format!(" {:>3} ", i + 1).fg(pal::FAINT), l.replace('\t', "    ").fg(pal::TEXT)]))
-                    .collect()
-            }
-        };
-        self.preview = Some((path, lines.clone()));
-        lines
+            _ => self.preview_want = Some((path, Instant::now(), false)),
+        }
+        vec![Line::from(" …".fg(pal::FAINT))]
     }
 }
 
@@ -2566,56 +2577,6 @@ fn fold(f: &mut Frame, t: u128) {
 fn exact_size(n: u64) -> String {
     let bytes = format!("{} byte{}", thousands(n as usize), if n == 1 { "" } else { "s" });
     if n < 1000 { bytes } else { format!("{}  ·  {bytes}", human(n)) }
-}
-
-/// Everything under `root` added up: apparent bytes and files. Links aren't followed and other
-/// filesystems mounted inside aren't entered (so / doesn't walk /proc or network shares).
-/// Gives up, with None, as soon as `stop` says so.
-fn tree_size(root: &Path, stop: impl Fn() -> bool) -> Option<(u64, u64)> {
-    if virtual_fs(root) {
-        return None; // /proc and /sys "hold" terabytes that aren't there
-    }
-    let dev = fs::metadata(root).ok()?.dev();
-    let (mut bytes, mut files, mut stack) = (0u64, 0u64, vec![root.to_path_buf()]);
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            if stop() {
-                return None;
-            }
-            let Ok(m) = e.metadata() else { continue }; // a DirEntry's metadata doesn't follow links
-            if m.is_dir() {
-                if m.dev() == dev {
-                    stack.push(e.path());
-                }
-            } else {
-                bytes += m.len();
-                files += 1;
-            }
-        }
-    }
-    Some((bytes, files))
-}
-
-/// Whether a folder is on a filesystem the kernel makes up (proc, sysfs, cgroups, devfs…),
-/// whose sizes mean nothing.
-fn virtual_fs(p: &Path) -> bool {
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // proc, sysfs, devtmpfs/devpts, debugfs, tracefs, securityfs, cgroup2, cgroup, bpf, pstore, efivarfs, configfs, fusectl
-        const KINDS: [i64; 13] = [0x9fa0, 0x6265_6572, 0x1cd1, 0x6462_6720, 0x7472_6163, 0x7363_6673, 0x6367_7270, 0x0027_e0eb, 0xcafe_4a11, 0x6165_676c, 0xde5e_81e4, 0x6265_6570, 0x6573_5543];
-        KINDS.contains(&(st.f_type as i64))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy().into_owned();
-        matches!(name.as_str(), "devfs" | "autofs" | "nullfs")
-    }
 }
 
 fn thousands(n: usize) -> String {
@@ -2733,7 +2694,7 @@ fn complete(dir: &Path, text: &str) -> Option<String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.to_lowercase().starts_with(&lower) && (part.starts_with('.') || !n.starts_with('.')))
         .collect();
-    names.sort_by(|a, b| natural(a, b));
+    names.sort_by(|a, b| scan::natural(a, b));
     let name = names.first()?;
     Some(format!("{}/", &name[part.len()..])).filter(|s| s != "/" || !part.is_empty())
 }
@@ -2778,68 +2739,6 @@ fn load_chords() -> (Vec<Chord>, Option<String>) {
         v.push(Chord { keys, act });
     }
     (v, err)
-}
-
-fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
-    let mut v: Vec<Entry> = fs::read_dir(dir)?
-        .flatten()
-        .filter_map(|d| {
-            let lmeta = d.metadata().ok()?;
-            let path = d.path();
-            let link = lmeta.is_symlink().then(|| fs::read_link(&path).map(|t| t.display().to_string()).unwrap_or_default());
-            let meta = if link.is_some() { fs::metadata(&path).unwrap_or(lmeta) } else { lmeta };
-            let name = d.file_name().to_string_lossy().into_owned();
-            Some(Entry {
-                hidden: name.starts_with('.'),
-                dir: meta.is_dir(),
-                size: meta.len(),
-                mtime: meta.modified().ok(),
-                mode: meta.mode(),
-                uid: meta.uid(),
-                exec: meta.is_file() && meta.mode() & 0o111 != 0 && platform::runnable(&path),
-                name,
-                path,
-                link,
-            })
-        })
-        .collect();
-    v.sort_by(|a, b| (!a.dir, a.hidden).cmp(&(!b.dir, b.hidden)).then_with(|| natural(&a.name, &b.name)));
-    Ok(v)
-}
-
-/// file2 before file10, case ignored.
-fn natural(a: &str, b: &str) -> Ordering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return a.cmp(b),
-            (None, _) => return Ordering::Less,
-            (_, None) => return Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let num = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s.trim_start_matches('0').to_string()
-                };
-                let (s, t) = (num(&mut x), num(&mut y));
-                let o = s.len().cmp(&t.len()).then(s.cmp(&t));
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            (Some(c), Some(d)) => {
-                let o = c.to_lowercase().cmp(d.to_lowercase());
-                if o != Ordering::Equal {
-                    return o;
-                }
-                x.next();
-                y.next();
-            }
-        }
-    }
 }
 
 fn git_status(dir: PathBuf) -> mpsc::Receiver<(PathBuf, HashMap<String, char>)> {
@@ -3155,10 +3054,6 @@ fn ago(t: Option<SystemTime>) -> String {
     }
 }
 
-fn icon(e: &Entry) -> char {
-    icons::icon(&e.name, e.dir, e.link.is_some(), e.exec, false)
-}
-
 /// The top hit when its name is the whole of `q`, and whether no longer name among the hits starts with `q`.
 fn exact(q: &str, hits: &[PathBuf]) -> Option<(PathBuf, bool)> {
     let q = q.to_lowercase();
@@ -3316,18 +3211,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_size_adds_up_without_following_links() {
-        let root = std::env::temp_dir().join(format!("lealand-size-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::write(root.join("x"), [0u8; 100]).unwrap();
-        fs::write(root.join("a/b/y"), [0u8; 50]).unwrap();
-        std::os::unix::fs::symlink(&root, root.join("a/loop")).unwrap();
-        let (bytes, files) = tree_size(&root, || false).unwrap();
-        let link_len = fs::symlink_metadata(root.join("a/loop")).unwrap().len();
-        assert_eq!((bytes, files), (150 + link_len, 3));
-        assert_eq!(tree_size(&root, || true), None);
-        fs::remove_dir_all(&root).unwrap();
+    fn sizes_read_well() {
         assert_eq!(exact_size(512), "512 bytes");
         assert_eq!(exact_size(4_404_019), "4.2M  ·  4,404,019 bytes");
     }
