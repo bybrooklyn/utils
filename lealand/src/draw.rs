@@ -4,38 +4,19 @@ use super::*;
 
 impl App {
     pub(crate) fn draw(&mut self, f: &mut Frame) {
+        self.frame = f.area();
         if let Some(t) = self.intro {
             return self.draw_intro(f, t.elapsed().as_millis());
         }
         if matches!(self.mode, Mode::View { .. }) {
-            return self.draw_view(f);
+            self.draw_view(f);
+            return self.draw_menu(f);
         }
         self.draw_main(f);
         self.draw_menu(f);
         if let Some(t) = self.outro {
             fold(f, t.elapsed().as_millis());
         }
-    }
-
-    /// The right-click menu, over the listing next to where the click was.
-    pub(crate) fn draw_menu(&mut self, f: &mut Frame) {
-        let Mode::Menu { items, sel, at } = &self.mode else { return };
-        let area = f.area();
-        let w = items.iter().map(|i| i.label().1.width()).max().unwrap_or(0) as u16 + 8;
-        let r = menu_rect((area.x + at.0, area.y + at.1), w, items.len() as u16 + 2, area);
-        let lines: Vec<Line> = items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| {
-                let (k, name) = it.label();
-                let l = Line::from(vec![format!(" {k}  ").fg(pal::AMBER), name.fg(if *it == Item::Trash { pal::RED } else { pal::TEXT })]);
-                if i == *sel { l.style(Style::new().bg(pal::SEL)) } else { l }
-            })
-            .collect();
-        let block = ratatui::widgets::Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(pal::FAINT));
-        f.render_widget(ratatui::widgets::Clear, r);
-        f.render_widget(Paragraph::new(lines).block(block), r);
-        self.menu_area = r;
     }
 
     pub(crate) fn draw_main(&mut self, f: &mut Frame) {
@@ -57,7 +38,7 @@ impl App {
         let left: Line;
         let rows = body.height as usize;
         match &self.mode {
-            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::Menu { .. } | Mode::View { .. } => {
+            Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } | Mode::View { .. } => {
                 (left, right) = self.head();
                 if self.sel < self.scroll {
                     self.scroll = self.sel;
@@ -354,7 +335,7 @@ impl App {
                     ("", "o opens it in its app, esc back"),
                     ("", "click links, the scrollbar, the keys"),
                     ("mouse", "click, click again, wheel"),
-                    ("", "right-click: a menu for that row"),
+                    ("", "right-click: a menu, on a row or not"),
                     ("", "click a crumb to go up to it"),
                     ("", "side buttons: back, forward"),
                     ("esc esc", "quit, shell stays put"),
@@ -431,7 +412,7 @@ impl App {
             Mode::Jump { .. } => "tab or enter goes  ·  ↑ ↓ picks  ·  esc cancels".to_string(),
             Mode::Cmd { .. } => "cd somewhere, or any shell command here  ·  tab completes  ·  ↑ ↓ earlier ones  ·  esc".to_string(),
             Mode::Pick { .. } => "enter opens and remembers  ·  tab just this once  ·  del forgets the app for this kind of file  ·  esc".to_string(),
-            Mode::Menu { .. } => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
+            _ if self.menu.is_some() => "↑ ↓ and enter, or the letter  ·  esc closes".to_string(),
             Mode::Help => "↑ ↓ scroll  ·  any other key closes  ·  chords in ~/.config/lealand/lealand.csv, settings in lealand.toml".to_string(),
             _ if !self.pending.is_empty() => return self.chord_hints(),
             _ => {

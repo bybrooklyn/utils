@@ -10,6 +10,7 @@ mod jump;
 mod listing;
 mod logo;
 mod markdown;
+mod menu;
 mod opens;
 mod pictures;
 mod platform;
@@ -92,7 +93,6 @@ enum Mode {
     Cmd { text: String, back: usize },
     Confirm(PathBuf),
     View { path: PathBuf, scroll: usize }, // reading a file, or looking at a picture, fullscreen
-    Menu { items: Vec<Item>, sel: usize, at: (u16, u16) }, // right-click menu; `at` is from the view's top left
     Rename { from: PathBuf, text: String },
 }
 
@@ -143,31 +143,6 @@ enum ViewBtn {
     Fit,
     Open,
     Back,
-}
-
-/// What the right-click menu offers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Item {
-    View,
-    Open,
-    OpenWith,
-    Rename,
-    CopyPath,
-    Trash,
-}
-
-impl Item {
-    /// The key that picks it, and its name.
-    fn label(self) -> (char, &'static str) {
-        match self {
-            Item::View => ('v', "view"),
-            Item::Open => ('o', "open"),
-            Item::OpenWith => ('w', "open with…"),
-            Item::Rename => ('r', "rename"),
-            Item::CopyPath => ('c', "copy path"),
-            Item::Trash => ('t', "trash"),
-        }
-    }
 }
 
 /// How long a folder's total is trusted before it's added up again.
@@ -228,7 +203,8 @@ struct App {
     view_btn_hover: Option<ViewBtn>,
     scrollbar: Option<(u16, u16, usize, usize)>, // column, top row, rows tall, lines in the document
     dragging: bool, // the scrollbar's thumb is held
-    menu_area: Rect, // where the right-click menu was drawn, for the mouse
+    menu: Option<menu::Menu>, // the right-click menu, over whatever is showing
+    frame: Rect,              // where ll drew last, in the terminal
     doc_pics: Vec<(markdown::Placed, PathBuf)>, // the pictures in the markdown being read
     term_ids: HashMap<(PathBuf, usize, u32), u32>, // pictures the terminal holds (by frame and width read at), by the id they were sent as
     term_order: std::collections::VecDeque<PathBuf>, // newest last, so the oldest can be freed
@@ -523,7 +499,8 @@ impl App {
             view_btn_hover: None,
             scrollbar: None,
             dragging: false,
-            menu_area: Rect::default(),
+            menu: None,
+            frame: Rect::default(),
             doc_pics: Vec::new(),
             term_ids: HashMap::new(),
             term_order: Default::default(),
@@ -579,11 +556,12 @@ impl App {
         let want = match &self.mode {
             Mode::Browse | Mode::Name { .. } | Mode::Rename { .. } | Mode::Confirm(_) | Mode::Cmd { .. } => self.entries.len().max(1),
             // only as much taller as the menu needs, so the listing doesn't jump about
-            Mode::Menu { items, .. } => self.entries.len().max((items.len() + 2).saturating_sub(CHROME as usize)),
             Mode::Help | Mode::View { .. } => 999, // as tall as the terminal
             Mode::Jump { .. } => self.entries.len().max(8),
             Mode::Pick { apps, handles, used, filter, more, .. } => pick_rows(apps, *handles, used, filter, *more).len().clamp(3, 16),
         };
+        // only as much taller as an open menu needs, so the listing doesn't jump about
+        let want = want.max(self.menu.as_ref().map_or(0, |m| (m.items.len() + 2).saturating_sub(CHROME as usize)));
         let cap = if matches!(self.mode, Mode::Help | Mode::View { .. }) { terminal::size().map_or(24, |s| s.1) } else { self.max_height() };
         (want as u16 + CHROME).min(cap)
     }
@@ -688,6 +666,9 @@ impl App {
             KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(c),
             _ => None,
         };
+        if self.menu.is_some() {
+            return self.menu_key(ch, combo);
+        }
         if matches!(self.mode, Mode::View { .. }) {
             return self.view_key(ch, combo);
         }
@@ -738,24 +719,6 @@ impl App {
                 (_, key!(esc)) => self.mode = Mode::Browse,
                 _ => {}
             },
-            Mode::Menu { items, sel, .. } => {
-                let n = items.len();
-                match (ch, combo) {
-                    (_, key!(up)) => *sel = (*sel + n - 1) % n,
-                    (_, key!(down)) => *sel = (*sel + 1) % n,
-                    (_, key!(enter) | key!(right)) => {
-                        let it = items[*sel];
-                        self.menu_run(it);
-                    }
-                    (Some(c), _) => {
-                        if let Some(it) = items.iter().copied().find(|it| it.label().0 == c) {
-                            self.menu_run(it);
-                        }
-                    }
-                    (_, key!(esc) | key!(left)) => self.mode = Mode::Browse,
-                    _ => {}
-                }
-            }
             Mode::Rename { from, text } => match (ch, combo) {
                 (Some(c), _) => text.push(c),
                 (_, key!(backspace)) => {
@@ -959,33 +922,6 @@ impl App {
         }
     }
 
-    /// Opens the right-click menu for the selected row, `at` columns and rows from the view's
-    /// top left.
-    fn menu(&mut self, at: (u16, u16)) {
-        let Some(e) = self.selected() else { return };
-        let items = menu_items(e.dir, !e.dir && viewable(&e.path, e.size));
-        self.pending.clear();
-        self.mode = Mode::Menu { items, sel: 0, at };
-    }
-
-    fn menu_run(&mut self, it: Item) {
-        self.mode = Mode::Browse;
-        let Some(e) = self.selected() else { return };
-        let (path, dir) = (e.path.clone(), e.dir);
-        match it {
-            Item::View => self.view(path),
-            Item::Open if dir => self.go(path, None, true),
-            Item::Open => self.open(path, false),
-            Item::OpenWith => self.open(path, true),
-            Item::Rename => {
-                let text = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                self.mode = Mode::Rename { from: path, text };
-            }
-            Item::CopyPath => self.copy(&path),
-            Item::Trash => self.mode = Mode::Confirm(path),
-        }
-    }
-
     /// Renames `from` to `to` in the same folder, with the cursor following it.
     fn rename(&mut self, from: &Path, to: &str) {
         let old = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1066,29 +1002,11 @@ impl App {
             self.intro = None;
             self.cascade = None;
         }
+        if self.menu_mouse(&m) {
+            return;
+        }
         if matches!(self.mode, Mode::View { .. }) {
             return self.view_mouse(m);
-        }
-        if let Mode::Menu { items, sel, .. } = &mut self.mode {
-            let a = self.menu_area;
-            // the rows inside the border
-            let inside = m.column > a.x && m.column + 1 < a.x + a.width && m.row > a.y && m.row + 1 < a.y + a.height;
-            let row = usize::from(m.row.saturating_sub(a.y + 1));
-            match m.kind {
-                MouseEventKind::Moved if inside && row < items.len() => *sel = row,
-                MouseEventKind::Down(MouseButton::Left) if inside && row < items.len() => {
-                    let it = items[row];
-                    self.menu_run(it);
-                }
-                MouseEventKind::Down(MouseButton::Right) => {
-                    // somewhere else: the menu moves there
-                    self.mode = Mode::Browse;
-                    self.mouse(m);
-                }
-                MouseEventKind::Down(_) if !inside => self.mode = Mode::Browse,
-                _ => {}
-            }
-            return;
         }
         if !matches!(self.mode, Mode::Browse) {
             self.hover = None;
@@ -1121,16 +1039,7 @@ impl App {
                     self.enter();
                 }
             }
-            MouseEventKind::Down(MouseButton::Right) => {
-                let Some(row) = m.row.checked_sub(self.body_top).map(usize::from).filter(|&r| r < self.rows) else { return };
-                let i = self.scroll + row;
-                if i < self.entries.len() {
-                    self.sel = i;
-                    self.click_at = None;
-                    // from the view's top left, which sits three rows above the listing
-                    self.menu((m.column, m.row - self.body_top.saturating_sub(3)));
-                }
-            }
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(&m),
             _ => {}
         }
     }
@@ -1790,25 +1699,6 @@ fn viewable(p: &Path, size: u64) -> bool {
     }
 }
 
-/// What the right-click menu offers for a folder, or a file (with View when the viewer can show it).
-fn menu_items(dir: bool, viewable: bool) -> Vec<Item> {
-    match (dir, viewable) {
-        (true, _) => vec![Item::Open, Item::Rename, Item::CopyPath, Item::Trash],
-        (false, true) => vec![Item::View, Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
-        (false, false) => vec![Item::Open, Item::OpenWith, Item::Rename, Item::CopyPath, Item::Trash],
-    }
-}
-
-/// Where a `w` by `h` menu goes for a click at `at`: just below and right of it, or above it
-/// when there's no room below, and always inside `area`.
-fn menu_rect(at: (u16, u16), w: u16, h: u16, area: Rect) -> Rect {
-    let (w, h) = (w.min(area.width), h.min(area.height));
-    let x = at.0.min(area.x + area.width - w);
-    let below = at.1 + 1;
-    let y = if below + h <= area.y + area.height { below } else { at.1.saturating_sub(h).max(area.y) };
-    Rect { x, y, width: w, height: h }
-}
-
 fn tilde(p: &Path) -> String {
     let home = jump::home();
     match p.strip_prefix(&home) {
@@ -1940,30 +1830,6 @@ mod tests {
         assert!(!viewable(&txt, VIEW_MAX + 1)); // too big to read here
         assert_eq!(markdown::render(&fs::read_to_string(&md).unwrap(), 40).len(), 2); // the heading and the rule under it
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn menu_offers_the_right_things() {
-        assert_eq!(menu_items(true, false), [Item::Open, Item::Rename, Item::CopyPath, Item::Trash]);
-        assert_eq!(menu_items(false, true)[0], Item::View);
-        assert!(!menu_items(false, false).contains(&Item::View));
-        // every item's key is different, so a letter always means one thing
-        let keys: Vec<char> = menu_items(false, true).iter().map(|i| i.label().0).collect();
-        assert!(keys.iter().all(|k| keys.iter().filter(|o| *o == k).count() == 1));
-    }
-
-    #[test]
-    fn menu_stays_on_screen() {
-        let area = Rect { x: 0, y: 10, width: 80, height: 12 };
-        // room below: just under the click
-        assert_eq!(menu_rect((5, 11), 20, 8, area), Rect { x: 5, y: 12, width: 20, height: 8 });
-        // near the bottom: above the click instead
-        assert_eq!(menu_rect((5, 20), 20, 8, area), Rect { x: 5, y: 12, width: 20, height: 8 });
-        // near the right edge: pulled left
-        assert_eq!(menu_rect((75, 11), 20, 8, area).x, 60);
-        // taller than the view: squeezed into it
-        let r = menu_rect((5, 15), 20, 30, area);
-        assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
     }
 
     #[test]

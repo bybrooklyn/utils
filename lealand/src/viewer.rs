@@ -13,6 +13,8 @@ impl App {
             return Ok(());
         }
         let target = match &self.mode {
+            // a picture would cover the menu, so it steps aside while one is open
+            _ if self.menu.is_some() => None,
             Mode::View { path, .. } if preview::is_image(path) => Some((path.clone(), self.view_area, true)),
             Mode::View { .. } => None,
             _ if self.full => self.selected().filter(|e| !e.dir && preview::is_image(&e.path)).map(|e| (e.path.clone(), self.image_area, false)),
@@ -125,7 +127,7 @@ impl App {
     pub(crate) fn place_doc_images(&mut self) -> io::Result<()> {
         let cell = cell_px();
         let want = match &self.mode {
-            Mode::View { path, scroll } if !self.doc_pics.is_empty() && preview::can_draw_images() => {
+            Mode::View { path, scroll } if !self.doc_pics.is_empty() && preview::can_draw_images() && self.menu.is_none() => {
                 // the ones on screen are asked for; how many are in says when to place them again
                 let (scroll, r) = (*scroll, self.doc_rect);
                 let mut ready = 0;
@@ -487,6 +489,7 @@ impl App {
             }
             (_, key!(esc)) if self.view_sel.is_some() => self.view_sel = None,
             (Some('y'), _) if self.view_sel.is_some() => self.copy_selection(),
+        (_, key!(ctrl - a)) if !pic => self.select_all(),
             (_, key!(esc) | key!(left) | key!(backspace)) => self.view_back(),
             (Some('o'), _) => {
                 self.close_view();
@@ -549,7 +552,12 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if link.is_some() => self.follow(&link.unwrap().1),
             // the left half of a picture goes back one, the right half on one
             MouseEventKind::Down(MouseButton::Left) if on_pic => self.view_step(m.column >= r.x + r.width / 2),
-            MouseEventKind::Down(MouseButton::Right | MouseButton::X1) => self.view_back(),
+            MouseEventKind::Down(MouseButton::Right) => {
+                let items = menu::doc_items(self.view_sel.is_some(), pic);
+                let path = path.clone();
+                self.open_menu(items, (m.column, m.row), path);
+            }
+            MouseEventKind::Down(MouseButton::X1) => self.view_back(),
             _ => {}
         }
     }
@@ -649,6 +657,15 @@ impl App {
         let len = self.view_lines.as_ref().map_or(0, |l| l.2.len());
         s.head.0 = if edge < 0 { *scroll } else { (*scroll + rows).saturating_sub(1).min(len.saturating_sub(1)) };
         s.moved = true;
+    }
+
+    /// Selects the whole document (ctrl a), ready for y to copy.
+    pub(crate) fn select_all(&mut self) {
+        let len = self.view_lines.as_ref().map_or(0, |l| l.2.len());
+        if len == 0 {
+            return;
+        }
+        self.view_sel = Some(DocSel { anchor: (0, 0), head: (len - 1, u16::MAX - 1), held: false, moved: true, link: None, edge: 0, edge_at: Instant::now() });
     }
 
     /// The selected text, in order, without gutters, bullets or bars; rows that wrap are joined.
