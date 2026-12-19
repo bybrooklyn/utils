@@ -4,7 +4,8 @@ Wants=wireplumber.service
 After=wireplumber.service pipewire-pulse.service
 
 [Service]
-Type=oneshot
+# Not oneshot: it can wait minutes for a slow sound card, and login shouldn't.
+Type=exec
 ExecStart=%h/.local/bin/pcfix audio --boot
 
 [Install]

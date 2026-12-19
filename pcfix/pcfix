@@ -5,14 +5,20 @@
     pcfix audio      bring back sound outputs that failed to appear
     pcfix kwin       make KWin's global shortcuts fire again (was kfix)
     pcfix audio --boot
-                     what the login service runs: wait for PipeWire, then
-                     fix audio only if something is missing
+                     what the login service runs: wait for PipeWire and
+                     the default output's sound card, then fix audio only
+                     if something is missing
 
 Audio: the onboard USB codec (shows up as "Generic USB Audio") is sometimes
 not ready when PipeWire opens it at boot, so its Headphones / Speaker / S/PDIF
 outputs fail with "Device or resource busy" and never get made.  Any card
 whose active profile promises more outputs or inputs than PipeWire actually
 made is switched off and back on, which makes WirePlumber try again.
+
+Sometimes it goes worse: WirePlumber reads the card while it is still busy,
+never sees its HiFi profile, and leaves the card off.  There is nothing to
+switch back on then, so when a card no longer offers the profile WirePlumber
+saved for it, WirePlumber is restarted to make it read the card again.
 
 KWin: a second kwin_wayland on the same session bus registers the same 'kwin'
 component into kglobalacceld; when it exits it clears the present flag on
@@ -21,6 +27,7 @@ unpresented (setInactive), then set again with SetPresent and its own keys,
 which forces a clean unregister/register without changing any keys.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,6 +55,25 @@ def pipewire_up():
         return False
 
 
+def wireplumber_state(name):
+    """One of WirePlumber's saved state files, as a dict."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    try:
+        with open(os.path.join(base, "wireplumber", name)) as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except OSError:
+        return {}
+
+
+def default_card():
+    """The sound card the chosen default output is on, or None if it isn't ALSA."""
+    sink = wireplumber_state("default-nodes").get("default.configured.audio.sink", "")
+    kind, _, rest = sink.partition(".")
+    if kind != "alsa_output" or "." not in rest:
+        return None
+    return "alsa_card." + rest.rpartition(".")[0]
+
+
 def restart_pipewire():
     say("audio: PipeWire is not answering, restarting it")
     subprocess.run(["systemctl", "--user", "restart",
@@ -60,14 +86,42 @@ def restart_pipewire():
     return False
 
 
+def stale_cards():
+    """Cards that don't offer the profile WirePlumber saved for them.
+
+    Only ALSA cards: a Bluetooth headset's profiles change with its codec.
+    """
+    saved = wireplumber_state("default-profile")
+    return [(c["name"], saved[c["name"]]) for c in pactl_json("cards")
+            if c["name"].startswith("alsa_card.") and c["name"] in saved
+            and saved[c["name"]] not in c["profiles"]]
+
+
+def reread_cards(wanted):
+    """Restart WirePlumber so it reads every card again, and wait for the wanted ones."""
+    subprocess.run(["systemctl", "--user", "restart", "wireplumber.service"])
+    for _ in range(10):
+        time.sleep(1)
+        names = [c["name"] for c in pactl_json("cards")] if pipewire_up() else []
+        if all(w in names for w in wanted) and not stale_cards():
+            break
+    time.sleep(3)  # let WirePlumber make its nodes
+
+
 def broken_cards():
-    """Cards whose active profile promises more nodes than exist."""
+    """Cards whose profile promises more nodes than exist.
+
+    A card that is off counts too, unless off is what was saved for it.
+    """
+    saved = wireplumber_state("default-profile")
     sinks = pactl_json("sinks")
     sources = [s for s in pactl_json("sources")
                if s["properties"].get("device.class") != "monitor"]
     out = []
     for card in pactl_json("cards"):
         prof = card.get("active_profile")
+        if prof == "off":
+            prof = saved.get(card["name"])
         if not prof or prof == "off" or prof not in card["profiles"]:
             continue
         want = card["profiles"][prof]
@@ -97,10 +151,14 @@ def move_streams(old, new):
 
 def fix_audio(boot=False):
     if boot:
-        # Wait for PipeWire and at least one card, then let WirePlumber settle.
-        for _ in range(60):
-            if pipewire_up() and pactl_json("cards"):
-                break
+        # Wait for PipeWire and the default output's card, then let WirePlumber
+        # settle.  A slow disk can hold the USB sound driver back for minutes.
+        card = default_card()
+        for _ in range(300):
+            if pipewire_up():
+                names = [c["name"] for c in pactl_json("cards")]
+                if card in names or (names and not card):
+                    break
             time.sleep(1)
         time.sleep(5)
 
@@ -109,20 +167,36 @@ def fix_audio(boot=False):
         return False
 
     before = run("pactl", "get-default-sink", check=False)
+    stale = stale_cards()
+    restarted = bool(stale)
+    for attempt in range(1, 4):
+        if not stale:
+            break
+        for card, prof in stale:
+            say(f"audio: {card} has lost its {prof} profile; "
+                f"restarting WirePlumber to read it again (try {attempt})")
+        reread_cards([card for card, _ in stale])
+        stale = stale_cards()
+
     bad = broken_cards()
-    if not bad:
-        say("audio: every output is there, default is", before)
+    if not bad and not restarted:
+        card = default_card()
+        if card and card not in [c["name"] for c in pactl_json("cards")]:
+            say(f"audio: {card}, the card your default output is on, isn't connected; "
+                f"using {before}")
+        else:
+            say("audio: every output is there, default is", before)
         return True
 
     for attempt in range(1, 4):
+        if not bad:
+            break
         for card, prof, ms, mi in bad:
             say(f"audio: {card} ({prof}) is missing {ms} output(s), {mi} input(s); "
                 f"switching it off and on (try {attempt})")
             cycle(card, prof)
         time.sleep(2 + attempt)
         bad = broken_cards()
-        if not bad:
-            break
 
     after = run("pactl", "get-default-sink", check=False)
     if after and before and after != before:
@@ -131,8 +205,9 @@ def fix_audio(boot=False):
     else:
         say("audio: default is", after)
 
-    if bad:
-        say("audio: still missing after 3 tries:", ", ".join(c for c, *_ in bad))
+    if stale or bad:
+        names = dict.fromkeys(c for c, *_ in stale + bad)
+        say("audio: still missing after 3 tries:", ", ".join(names))
         say("       journalctl --user -b -u pipewire -u wireplumber | grep -i busy")
         return False
     return True
