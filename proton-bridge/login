@@ -1,0 +1,21 @@
+#!/bin/sh
+# Sign in to Proton (or change accounts), then start Bridge again.
+# Leaves the mail-app settings, with Bridge's own generated password, in
+# account-info next to this script (readable only by you).
+set -eu
+cd "$(dirname "$0")"
+umask 077
+trap 'docker compose up -d' EXIT
+docker compose stop
+echo
+echo "At the >>> prompt type:  login"
+echo "When it says the account was added, type:  exit"
+echo
+docker compose run --rm bridge cli
+printf 'info 0\nexit\n' | docker compose run --rm -T bridge cli > account-info
+if grep -q '^Password:' account-info; then
+  echo "Signed in. Mail-app settings saved in $(pwd)/account-info"
+else
+  echo "No signed-in account found. Run this again." >&2
+  exit 1
+fi

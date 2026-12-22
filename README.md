@@ -7,6 +7,7 @@ General stuff I use every day on my PC and my home server. Each folder is its ow
 | [ups-guard](ups-guard/) | When the UPS goes on battery: sheds server load, warns and powers down PCs, tells Claude Code sessions. Uses NUT. |
 | [pcfix](pcfix/) | Brings back sound outputs that didn't show up at boot, and KWin shortcuts that stopped working (this used to be `kfix`). |
 | [quest-wireless-adb](quest-wireless-adb/) | Turns wireless adb back on every time a Meta Quest reboots. |
+| [proton-bridge](proton-bridge/) | Proton Mail Bridge on a headless server, in Docker, reachable only over your private network. |
 | [mc-gate](mc-gate/) | One front door for my Minecraft servers: routes by name, wakes sleeping servers when someone joins, stops empty ones. |
 | [dotfiles](dotfiles/) | My zsh setup and prompt, plus btop, fastfetch and micro configs. |
 | [lealand](lealand/) | `ll`: walk around folders with the arrow keys under the prompt, land the shell where you stop. Two-letter chords open Claude Code, Dolphin and the rest. |
