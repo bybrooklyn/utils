@@ -416,6 +416,21 @@ impl Tree {
         (n.first, n.own, n.kind) = (NONE, Sums::default(), Kind::Pending);
     }
 
+    /// `top` and everything in it that isn't gone, each folder before what's in it.
+    pub fn all_under(&self, top: u32) -> Vec<u32> {
+        let mut here = vec![false; self.nodes.len() - top as usize];
+        let mut out = Vec::new();
+        for id in top..self.nodes.len() as u32 {
+            let n = self.node(id);
+            let inside = n.parent != NONE && n.parent >= top && here[(n.parent - top) as usize];
+            if id == top || (inside && !n.gone) {
+                here[(id - top) as usize] = true;
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Folders that were read badly or left out, under `top`.
     pub fn trouble(&self, top: u32) -> (Vec<u32>, Vec<u32>) {
         let (mut unread, mut skipped) = (Vec::new(), Vec::new());
