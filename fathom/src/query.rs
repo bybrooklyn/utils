@@ -39,6 +39,7 @@ pub struct Ask {
     pub dirs: bool,
     pub max_age: Option<i64>,
     pub save: bool,
+    pub progress: bool, // as lines of JSON on stderr, for a program
     pub opts: Options, // its filter is what find looks for
 }
 
@@ -78,6 +79,40 @@ pub fn run(cmd: Cmd, ask: &Ask) -> io::Result<()> {
     Ok(())
 }
 
+/// Waits for a scan, saying on stderr how far along it is: a line that keeps changing in a terminal,
+/// or a line of JSON twice a second for a program that asked for it.
+fn watch(s: &mut scan::Scan, lines: bool) -> Found {
+    let tty = io::stderr().is_terminal() && !lines;
+    let mut next = if lines { Duration::from_millis(250) } else { Duration::from_millis(300) };
+    let mut drawn = false;
+    while (tty || lines) && !s.done() {
+        std::thread::sleep(Duration::from_millis(5));
+        let took = s.began().elapsed();
+        if took < next {
+            continue;
+        }
+        let (part, files) = (s.far.part(), s.far.files());
+        let at = s.at().map(|p| tilde(&p)).unwrap_or_default();
+        if lines {
+            next = took + Duration::from_millis(500);
+            eprintln!("{}", json!({ "progress": (part * 1000.0).round() / 1000.0, "files": files, "guess": s.far.guess(), "seconds": (took.as_secs_f64() * 10.0).round() / 10.0, "at": at }));
+        } else {
+            next = took + Duration::from_millis(80);
+            drawn = true;
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            let cols = if unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 { ws.ws_col as usize } else { 80 };
+            let (full, left) = bar(part, 20);
+            let line = format!("{full}{} {:>5}  {}  {:.1} s  ", "·".repeat(left), format!("{}{}", if s.far.guess() { "~" } else { "" }, pct(part)), count(files, "file"), took.as_secs_f64());
+            let at = fit_end(&at, cols.saturating_sub(text::width(&line) + 1));
+            eprint!("\r\x1b[2K{}", fit(&(line + &at), cols - 1).trim_end());
+        }
+    }
+    if drawn {
+        eprint!("\r\x1b[2K");
+    }
+    s.wait()
+}
+
 /// Whether this is the whole of a folder, scanned the usual way. Only those are saved.
 fn plain(ask: &Ask) -> bool {
     ask.opts.excludes.is_empty() && !ask.opts.follow
@@ -97,7 +132,7 @@ fn fresh(cmd: Cmd, ask: &Ask, files: bool) -> io::Result<Got> {
         opts.filter = None;
     }
     let mut s = scan::start(&ask.path, opts)?;
-    let found = s.wait();
+    let found = watch(&mut s, ask.progress);
     let (at, took) = (s.at, s.began().elapsed());
     let tree = std::mem::take(&mut *s.tree.lock().unwrap());
     if ask.save && took > SLOW && plain(ask) {
@@ -633,14 +668,14 @@ pub fn sizes(paths: &[PathBuf], ask: &Ask) -> bool {
                 return Ok(One { path: path.clone(), real, kind: "file", sums, dirs: 0, unread: 0 });
             }
             let mut s = scan::start(&real, Options { filter: None, ..ask.opts.clone() })?;
-            s.wait();
+            watch(&mut s, ask.progress);
             let t = s.tree.lock().unwrap();
             let n = t.node(ROOT);
             if !again {
                 all.add(n.total);
                 dirs += n.dirs;
                 for l in t.links.iter().filter(|l| l.counts() && !linked.insert(l.id)) {
-                    all.sub(l.sums);
+                    all.sub(l.sums());
                 }
             }
             Ok(One { path: path.clone(), real, kind: "dir", sums: n.total, dirs: n.dirs, unread: t.trouble(ROOT).0.len() })
@@ -761,7 +796,7 @@ mod tests {
 
     fn ask(path: &Path, rows: usize) -> Ask {
         let opts = Options { filter: Some(Filter { apparent: true, ..Default::default() }), ..Default::default() };
-        Ask { path: path.into(), json: true, apparent: true, depth: 9, rows, min: 0, dirs: false, max_age: None, save: false, opts }
+        Ask { path: path.into(), json: true, apparent: true, depth: 9, rows, min: 0, dirs: false, max_age: None, save: false, progress: false, opts }
     }
 
     fn json(cmd: Cmd, a: &Ask) -> Value {

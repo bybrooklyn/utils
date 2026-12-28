@@ -278,7 +278,7 @@ impl App {
             stale = true;
         }
         if self.view == View::Types && self.scan.is_none() && self.types.is_none() && self.types_done.as_ref().is_none_or(|t| t.0 != self.dir) {
-            let opts = Options { types: true, ..self.opts.clone() };
+            let opts = Options { types: true, note: false, ..self.opts.clone() };
             match scan::start(&self.path(), opts) {
                 Ok(s) => self.types = Some(s),
                 Err(e) => {
@@ -314,7 +314,7 @@ impl App {
         self.elsewhere.clear();
         if self.scan.is_none() {
             let t = self.tree.lock().unwrap();
-            self.elsewhere.extend(t.links.iter().filter(|l| l.dir == self.dir && !l.counts()).map(|l| l.name.clone()));
+            self.elsewhere.extend(t.links.iter().filter(|l| l.dir == self.dir && !l.counts()).map(|l| l.name(&t.names).into()));
         }
     }
 
@@ -789,10 +789,9 @@ impl App {
         let mut t = self.tree.lock().unwrap();
         for x in what {
             let (dir, name) = (x.key.0, &x.key.1);
-            if x.id.is_none_or(|id| !t.is_dir(id))
-                && let Some(l) = t.links.iter_mut().find(|l| l.dir == dir && l.name == *name)
-            {
-                l.gone = gone; // which name it's counted under is settled below
+            let link = t.links.iter().position(|l| l.dir == dir && *l.name(&t.names) == **name);
+            if let Some(i) = link.filter(|_| x.id.is_none_or(|id| !t.is_dir(id))) {
+                t.links[i].gone = gone; // which name it's counted under is settled below
             } else if let Some(id) = x.id {
                 t.node_mut(id).gone = gone;
             } else if gone {

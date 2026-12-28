@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { plan, scanner } from './fathom'
+import { complaints, plan, progress, scanner } from './fathom'
 
 const TOOL = 'mcp__fathom__scan'
 const ANSWER = '{"fathom":1}\n'
@@ -7,14 +7,14 @@ const ANSWER = '{"fathom":1}\n'
 describe('the command line', () => {
   test('paths come after --, with ~ filled in', () => {
     expect(plan({ command: 'size', paths: ['~/a b', '--name', '~x', '.'] }, '/home/me')).toEqual({
-      argv: ['size', '--json', '--', '/home/me/a b', '--name', '~x', '.'],
+      argv: ['size', '--json', '--progress', '--', '/home/me/a b', '--name', '~x', '.'],
     })
   })
 
   test('options are written as fathom takes them', () => {
     const args = { command: 'find', paths: ['/x'], names: ['*.iso', '-n'], min: '1G', rows: 5, dirs: false, followLinks: true }
     expect(plan(args, undefined)).toEqual({
-      argv: ['find', '--json', '--rows=5', '--min=1G', '--name=*.iso', '--name=-n', '--follow', '--', '/x'],
+      argv: ['find', '--json', '--progress', '--rows=5', '--min=1G', '--name=*.iso', '--name=-n', '--follow', '--', '/x'],
     })
   })
 
@@ -67,15 +67,44 @@ describe('which shell commands scan', () => {
   for (const command of others) test(`not: ${command}`, () => expect(scanner(command)).toBeUndefined())
 })
 
-test('the tool runs fathom and answers with its JSON', async ($, on) => {
+const LINE = '{"progress":0.5,"guess":true,"files":1234567,"seconds":1.5,"at":"~/x"}\n'
+
+test('progress is read from whole lines, and kept out of complaints', () => {
+  expect(progress(LINE + '{"progress":0.7,"gu')).toBe('fathom ━━━━━━────── ~50%  1,234,567 files  1.5 s  ~/x')
+  expect(progress('{"progr')).toBeUndefined()
+  expect(complaints(`${LINE}fathom: nope: no such file\n`)).toBe('fathom: nope: no such file')
+})
+
+test('the tool runs fathom, shows how far it is, and answers with its JSON', async ($, on) => {
   const ran: (readonly string[])[] = []
+  const shown: (string | undefined)[] = []
   on('env.get', () => ({ value: '/home/me' }))
-  on('process.run', (_, e) => {
+  on('ui.status', (_, e) => {
+    shown.push(e.text)
+    return { value: undefined }
+  })
+  on('process.spawn', async function* (_, e) {
     ran.push(e.argv)
-    return { value: { exitCode: 0, stdout: ANSWER, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    yield { stream: 'stderr', text: LINE.slice(0, 20) } as const
+    yield { stream: 'stderr', text: LINE.slice(20) } as const
+    yield { stream: 'stdout', text: ANSWER } as const
+    return { value: { code: 0, signal: null } }
   })
   const answer = await $.tool.call({ tool: TOOL, command: 'tree', paths: ['~/x'] })
-  expect(ran).toEqual([['fathom', 'tree', '--json', '--', '/home/me/x']])
+  expect(ran).toEqual([['fathom', 'tree', '--json', '--progress', '--', '/home/me/x']])
+  expect(answer.result).toBe(ANSWER.trim())
+  expect(shown[0]).toContain('~50%')
+  expect(shown.at(-1)).toBeUndefined()
+})
+
+test('a fathom from before --progress is asked again without it', async ($, on) => {
+  on('env.get', () => ({ value: '/home/me' }))
+  on('process.spawn', async function* (_, e) {
+    const old = e.argv.includes('--progress')
+    yield (old ? { stream: 'stderr', text: 'fathom: no option --progress (fathom --help lists them)\n' } : { stream: 'stdout', text: ANSWER }) as { stream: 'stderr' | 'stdout'; text: string }
+    return { value: { code: old ? 2 : 0, signal: null } }
+  })
+  const answer = await $.tool.call({ tool: TOOL, command: 'tree' })
   expect(answer.result).toBe(ANSWER.trim())
 })
 

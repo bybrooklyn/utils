@@ -142,24 +142,30 @@ impl Node {
 #[derive(Clone, Debug)]
 pub struct Link {
     pub id: (u64, u64), // device and inode
-    pub dir: u32,
-    pub name: Box<[u8]>,
-    pub sums: Sums,
+    disk: u64,
+    size: u64,
     pub mtime: i64,
+    pub dir: u32,
+    name_at: u32,
+    counted: u32, // the file's own entry, or the folder it was added to, or NONE
+    name_len: u16,
     pub gone: bool,
     pub symlink: bool,
     pub other: bool, // a symlink to a file that's in the scan anyway, so never the name it counts under
-    counted: Option<u32>, // the file's own entry, or the folder it was added to
 }
 
 impl Link {
-    pub fn new(id: (u64, u64), dir: u32, name: &[u8], sums: Sums, mtime: i64) -> Link {
-        Link { id, dir, name: name.into(), sums, mtime, gone: false, symlink: false, other: false, counted: None }
-    }
-
     /// Whether this is the name the file is counted under.
     pub fn counts(&self) -> bool {
-        self.counted.is_some()
+        self.counted != NONE
+    }
+
+    pub fn sums(&self) -> Sums {
+        Sums { disk: self.disk, size: self.size, files: 1 }
+    }
+
+    pub fn name<'a>(&self, names: &'a [u8]) -> &'a [u8] {
+        &names[self.name_at as usize..][..self.name_len as usize]
     }
 }
 
@@ -171,11 +177,12 @@ pub struct Batch {
     names: Vec<u8>,
     read: Vec<(u32, Sums, Option<Kind>, i64)>,
     gone: Vec<u32>,
+    links: Vec<Link>,
 }
 
 impl Batch {
     pub fn len(&self) -> usize {
-        self.made.len() + self.read.len()
+        self.made.len() + self.read.len() + self.links.len()
     }
 
     /// A new entry, `id`, in the folder `parent`.
@@ -191,6 +198,15 @@ impl Batch {
     /// What a folder, or part of one, held.
     pub fn read(&mut self, id: u32, own: Sums, kind: Option<Kind>, mtime: i64) {
         self.read.push((id, own, kind, mtime));
+    }
+
+    /// A name of a file that has several.
+    pub fn link(&mut self, id: (u64, u64), dir: u32, name: &[u8], sums: Sums, mtime: i64) -> &mut Link {
+        let (name_at, name_len) = (self.names.len() as u32, name.len() as u16);
+        self.names.extend_from_slice(name);
+        let (disk, size) = (sums.disk, sums.size);
+        self.links.push(Link { id, disk, size, mtime, dir, name_at, counted: NONE, name_len, gone: false, symlink: false, other: false });
+        self.links.last_mut().unwrap()
     }
 
     pub fn gone(&mut self, id: u32) {
@@ -257,6 +273,7 @@ impl Tree {
                 n.mtime = n.mtime.max(mtime);
             }
         }
+        self.links.extend(b.links.drain(..).map(|l| Link { name_at: base + l.name_at, ..l }));
         for id in b.gone.drain(..) {
             if id as usize >= self.nodes.len() {
                 self.nodes.resize(id as usize + 1, Node::blank());
@@ -288,6 +305,15 @@ impl Tree {
         let mut p = self.root.clone();
         p.extend(parts.iter().rev().map(|n| OsStr::from_bytes(n)));
         p
+    }
+
+    /// The path of an entry that may not have been written in yet, while a scan is under way.
+    pub fn path_so_far(&self, id: u32) -> Option<PathBuf> {
+        let mut at = id;
+        while at != ROOT {
+            at = self.nodes.get(at as usize)?.parent;
+        }
+        Some(self.path(id))
     }
 
     /// What's right in a folder, in no order, without what's gone.
@@ -350,10 +376,10 @@ impl Tree {
     pub fn settle_links(&mut self) {
         let mut links = std::mem::take(&mut self.links);
         for l in &mut links {
-            match l.counted.take() {
-                Some(id) if id == l.dir => self.node_mut(id).own.sub(l.sums),
-                Some(id) => self.node_mut(id).gone = true,
-                None => {}
+            match std::mem::replace(&mut l.counted, NONE) {
+                NONE => {}
+                id if id == l.dir => self.node_mut(id).own.sub(l.sums()),
+                id => self.node_mut(id).gone = true,
             }
         }
         // most folders hold many links, so look each one up only once
@@ -368,14 +394,15 @@ impl Tree {
         for names in links.chunk_by_mut(|a, b| a.id == b.id) {
             let here = names.iter_mut().filter(|l| !l.gone && !l.other && (gone.is_empty() || !gone.contains(&l.dir)));
             let Some(l) = here.min_by(|a, b| self.link_order(a, b)) else { continue };
-            l.counted = Some(if l.sums.size.max(l.sums.disk) >= KEEP {
-                let id = self.push(l.dir, &l.name, Kind::File, l.sums, l.mtime);
+            l.counted = if l.size.max(l.disk) >= KEEP {
+                let name = l.name(&self.names).to_vec();
+                let id = self.push(l.dir, &name, Kind::File, l.sums(), l.mtime);
                 self.node_mut(id).link = l.symlink;
                 id
             } else {
-                self.node_mut(l.dir).own.add(l.sums);
+                self.node_mut(l.dir).own.add(l.sums());
                 l.dir
-            });
+            };
         }
         self.links = links;
     }
@@ -396,7 +423,7 @@ impl Tree {
     /// Which of two names comes first in path order, found from where their folders part ways.
     fn link_order(&self, a: &Link, b: &Link) -> Ordering {
         let (mut x, mut y) = (a.dir, b.dir);
-        let (mut xn, mut yn) = (&*a.name, &*b.name);
+        let (mut xn, mut yn) = (a.name(&self.names), b.name(&self.names));
         while x != y {
             // the later entry can't be a folder the other is in, so step up from it
             if x > y {
@@ -418,8 +445,8 @@ impl Tree {
             at = next;
         }
         for l in &mut self.links {
-            if l.dir == id && l.counted == Some(id) {
-                l.counted = None;
+            if l.dir == id && l.counted == id {
+                l.counted = NONE;
             }
         }
         self.links.retain(|l| l.dir != id);
@@ -490,8 +517,10 @@ mod tests {
         let a = t.push(ROOT, b"a", Kind::Dir, Sums::default(), 0);
         for (big, id) in [(false, 1), (true, 2)] {
             let s = if big { sums(KEEP) } else { sums(100) };
-            t.links.push(Link::new((0, id), z, b"f", s, 0));
-            t.links.push(Link::new((0, id), a, b"f", s, 0));
+            let mut b = Batch::default();
+            b.link((0, id), z, b"f", s, 0);
+            b.link((0, id), a, b"f", s, 0);
+            t.take(&mut b);
         }
         let go = |t: &mut Tree| {
             t.settle_links();

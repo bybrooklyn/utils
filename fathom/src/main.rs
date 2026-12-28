@@ -1,6 +1,7 @@
 //! fathom: where the space went. A parallel disk usage scanner with a TUI for people, and commands
 //! that answer in text or JSON and never change a file, for agents.
 
+mod cage;
 mod draw;
 mod mounts;
 mod query;
@@ -41,7 +42,10 @@ Only the first, in a terminal, can change anything (it can move things to the tr
   -e, --exclude GLOB leave out files and folders with this name (again for another)
   -j, --threads N    how many threads scan
   --max-age AGE      tree, top, find --dirs: a saved scan this old will do
-  --no-save          don't save this scan (ones over 2 s are, in ~/.cache/fathom)";
+  --no-save          don't save this scan (ones over 2 s are, in ~/.cache/fathom)
+  --no-cap           let the kernel remember everything a big scan reads: over 1 GB of
+                     memory for a million files, and the next scan is quicker
+  --progress         say how far along it is on stderr, as lines of JSON";
 
 fn die(msg: &str) -> ! {
     eprintln!("fathom: {msg}");
@@ -99,7 +103,7 @@ fn main() {
     }
 
     let (mut paths, mut json, mut apparent, mut dirs, mut save) = (Vec::new(), false, false, false, true);
-    let (mut rows, mut depth, mut max_age) = (None, 4, None);
+    let (mut rows, mut depth, mut max_age, mut progress) = (None, 4, None, false);
     let (mut opts, mut f) = (Options::default(), Filter::default());
     let mut only: Vec<(String, &[Cmd])> = Vec::new(); // options given that go with some commands and not others
     let mut plain = false; // after --, everything is a path
@@ -124,6 +128,8 @@ fn main() {
             "-e" | "--exclude" => opts.excludes.push(value()),
             "-j" | "--threads" => opts.threads = number(value()).min(512),
             "--no-save" => save = false,
+            "--no-cap" => opts.cap = false,
+            "--progress" => progress = true,
             "-n" | "--rows" => rows = Some(number(value())),
             "-d" | "--depth" => depth = number(value()),
             "--min" => f.min = size(value()),
@@ -151,12 +157,15 @@ fn main() {
         die(&format!("{s} doesn't go with this command (fathom --help says where it does)"));
     }
     f.apparent = apparent;
+    opts.note = save;
+    // many threads each keeping freed memory for themselves adds up
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 8) };
 
     if paths.is_empty() {
         paths.push(".".into());
     }
     if cmd == Some(Cmd::Size) {
-        let ask = Ask { path: PathBuf::new(), json, apparent, depth, rows: 1, min: 0, dirs, max_age, save, opts };
+        let ask = Ask { path: PathBuf::new(), json, apparent, depth, rows: 1, min: 0, dirs, max_age, save, progress, opts };
         std::process::exit(if query::sizes(&paths, &ask) { 0 } else { 1 });
     }
     let path = paths.swap_remove(0);
@@ -177,7 +186,7 @@ fn main() {
     let min = f.min;
     opts.filter = Some(f);
     let rows = rows.unwrap_or(if cmd == Cmd::Tree { 40 } else { 20 });
-    let ask = Ask { path: full, json, apparent, depth, rows, min, dirs, max_age, save, opts };
+    let ask = Ask { path: full, json, apparent, depth, rows, min, dirs, max_age, save, progress, opts };
     if let Err(e) = query::run(cmd, &ask) {
         fail(e);
     }

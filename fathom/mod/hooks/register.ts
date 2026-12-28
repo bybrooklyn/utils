@@ -1,5 +1,5 @@
-import type { Register } from 'claude-code'
-import { type Args, COMMANDS, plan, reminder, scanner } from './fathom'
+import type { EngineInterface, Register } from 'claude-code'
+import { type Args, COMMANDS, complaints, plan, progress, reminder, scanner } from './fathom'
 
 const TOOL = 'mcp__fathom__scan'
 
@@ -63,14 +63,18 @@ export const register: Register = on => {
     // cargo's folder isn't always on the PATH Claude Code was started with
     for (const bin of ['fathom', ...(home ? [`${home}/.cargo/bin/fathom`] : [])]) {
       try {
-        const ran = await $.process.run([bin, ...p.argv], { timeoutMs: 300_000 })
-        const said = ran.stderr.trim()
-        if (ran.exitCode !== 0 && !ran.stdout) return { deny: said || `fathom ended with ${ran.exitCode}` }
-        const cut = ran.isStdoutTruncated ? '\n(cut short: ask for fewer rows)' : ''
-        return { result: ran.stdout.trim() + cut }
+        let ran = await run($, [bin, ...p.argv])
+        if (ran.complaint.includes('no option --progress')) {
+          // installed before it could say how far along it is
+          ran = await run($, [bin, ...p.argv.filter(a => a !== '--progress')])
+        }
+        if (!ran.out && ran.ended !== 0) return { deny: ran.complaint || `fathom ended with ${ran.ended}` }
+        return { result: ran.out.trim() }
       } catch (error) {
         const why = error instanceof Error ? error.message : String(error)
         if (!/ENOENT|not found|no such file/i.test(why)) return { deny: `fathom did not finish: ${why}` }
+      } finally {
+        $.ui.status(undefined)
       }
     }
     return { deny: 'fathom is not installed. Use du for now, and tell the person to run: bash ~/utils/fathom/install.sh (from github.com/bybrooklyn/utils)' }
@@ -81,6 +85,24 @@ export const register: Register = on => {
     .catch(($, e, next) => next(e))
   on('classic.PostToolUseFailure', { tool_name: 'Bash' }, async ($, e, next) => remind(e.tool_input, await next(e)))
     .catch(($, e, next) => next(e))
+}
+
+/** Runs fathom, with how far along it is in the status line meanwhile. */
+async function run($: EngineInterface, argv: string[]) {
+  let out = ''
+  let said = ''
+  const child = $.process.spawn({ argv })
+  for (;;) {
+    const piece = await child.next()
+    if (piece.done) return { out, complaint: complaints(said), ended: piece.value.code ?? piece.value.signal }
+    if (piece.value.stream === 'stdout') {
+      out += piece.value.text
+    } else {
+      said += piece.value.text
+      const line = progress(said)
+      if (line) $.ui.status(line)
+    }
+  }
 }
 
 /** Adds the reminder to what the hooks beneath said, when the command ran a scanner. */

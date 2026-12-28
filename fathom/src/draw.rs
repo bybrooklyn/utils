@@ -89,7 +89,10 @@ impl App {
         f.render_widget(Paragraph::new(left), line(0));
         let rw = (right.width() as u16).min(area.width);
         f.render_widget(Paragraph::new(right), Rect { x: area.width - rw, width: rw, ..line(0) });
-        f.render_widget(Paragraph::new("─".repeat(w).fg(pal::TRACK)), line(1));
+        let part = self.scan.as_ref().map_or(0.0, |s| s.far.part());
+        let full = ((w as f64 * part) as usize).min(w);
+        let rule = Line::from(vec!["━".repeat(full).fg(pal::AMBER), "─".repeat(w - full).fg(pal::TRACK)]);
+        f.render_widget(Paragraph::new(rule), line(1));
         let body = Rect { x: 0, y: self.body_top, width: area.width, height: self.height as u16 };
         f.render_widget(Paragraph::new(self.body(w)), body);
         if h > 4 {
@@ -138,7 +141,8 @@ impl App {
             Some(s) => {
                 const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
                 let t = s.began().elapsed();
-                format!("{} {:.1} s ", SPIN[t.as_millis() as usize / 100 % 8], t.as_secs_f64()).fg(pal::AMBER)
+                let about = if s.far.guess() { "~" } else { "" };
+                format!("{} {about}{}  {:.1} s ", SPIN[t.as_millis() as usize / 100 % 8], pct(s.far.part()), t.as_secs_f64()).fg(pal::AMBER)
             }
             None => format!("{:.1} s ", self.took.as_secs_f64()).fg(pal::FAINT),
         });
@@ -294,6 +298,13 @@ impl App {
             self.rows.iter().filter(|r| self.marked.contains(&r.key)).for_each(|r| all += r.sums.by(self.apparent));
             let n = text::count(self.marked.len() as u64, "item");
             return Line::from(fit(&format!(" {n} marked, {}   d trashes   esc clears", text::human(all)), w).fg(pal::AMBER));
+        }
+        if let Some(s) = self.scan.as_ref().filter(|_| self.mode == Mode::Browse) {
+            let (files, t) = (s.far.files(), s.began().elapsed().as_secs_f64());
+            let left = format!(" {}   {} a second   ", text::count(files, "file"), thousands((files as f64 / t.max(0.1)) as u64));
+            let at = s.at().map(|p| text::tilde(&p)).unwrap_or_default();
+            let at = fit_end(&at, w.saturating_sub(text::width(&left) + 1));
+            return Line::from(vec![fit(&left, text::width(&left).min(w)).fg(pal::DIM), at.fg(pal::FAINT)]);
         }
         let keys: &[(&str, &str)] = match self.mode {
             Mode::Filter => &[("enter", "open"), ("tab", "keep"), ("esc", "clear")],

@@ -80,6 +80,45 @@ fn save_in(dir: &Path, t: &Tree, about: &About) -> io::Result<()> {
     Ok(())
 }
 
+/// How many files a folder held at its last scan, or 0.
+pub fn expected(root: &Path) -> u64 {
+    counts().iter().find(|c| c.1 == root).map_or(0, |c| c.0)
+}
+
+/// Remembers how many files a folder holds, for the next scan's progress.
+pub fn note(root: &Path, files: u64) {
+    if root.as_os_str().as_bytes().contains(&b'\n') {
+        return;
+    }
+    let mut all = counts();
+    all.retain(|c| c.1 != root);
+    all.insert(0, (files, root.to_path_buf()));
+    all.truncate(50);
+    let mut b = Vec::new();
+    for (n, p) in all {
+        b.extend(format!("{n}\t").bytes());
+        b.extend(p.as_os_str().as_bytes());
+        b.push(b'\n');
+    }
+    let dir = folder();
+    let tmp = dir.join(format!("counts.{}", std::process::id()));
+    let made = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    let file = made.and_then(|_| fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp));
+    if file.and_then(|mut f| f.write_all(&b)).and_then(|_| fs::rename(&tmp, dir.join("counts"))).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn counts() -> Vec<(u64, PathBuf)> {
+    let b = fs::read(folder().join("counts")).unwrap_or_default();
+    let one = |l: &[u8]| {
+        let tab = l.iter().position(|c| *c == b'\t')?;
+        let n = std::str::from_utf8(&l[..tab]).ok()?.parse().ok()?;
+        Some((n, PathBuf::from(std::ffi::OsString::from_vec(l[tab + 1..].to_vec()))))
+    };
+    b.split(|c| *c == b'\n').filter_map(one).collect()
+}
+
 /// The saved scans in `dir`. Anything there that isn't one is left alone.
 fn list(dir: &Path) -> Vec<(PathBuf, About)> {
     fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), about(&e.path())?))).collect()

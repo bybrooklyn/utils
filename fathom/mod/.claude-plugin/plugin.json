@@ -1,6 +1,6 @@
 {
   "name": "fathom",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gives Claude fathom, a fast read-only disk usage scanner, to use instead of du, and reminds it after a du.",
   "author": { "name": "bybrooklyn" },
   "homepage": "https://github.com/bybrooklyn/utils/tree/main/fathom",

@@ -54,7 +54,7 @@ export function plan(args: Args, home: string | undefined): { argv: string[] } |
     return { deny: command === 'size' ? 'size needs at least one path' : `${command} takes one folder; size takes several` }
   }
 
-  const argv: string[] = [command, '--json']
+  const argv: string[] = [command, '--json', '--progress']
   for (const [name, { flag, kind, only }] of Object.entries(OPTIONS)) {
     const value = args[name as keyof Args]
     if (value === undefined || value === null || value === false) continue
@@ -107,6 +107,27 @@ export function scanner(command: string): string | undefined {
   }
   return undefined
 }
+
+/** The newest line of progress in what fathom has said on stderr so far, for the status line. */
+export function progress(said: string): string | undefined {
+  // the last piece may be half a line
+  for (const line of said.split('\n').slice(0, -1).reverse()) {
+    if (!line.startsWith('{"progress"')) continue
+    try {
+      const p = JSON.parse(line) as { progress: number; guess: boolean; files: number; seconds: number; at: string }
+      const full = Math.round(p.progress * 12)
+      const bar = '━'.repeat(full) + '─'.repeat(12 - full)
+      return `fathom ${bar} ${p.guess ? '~' : ''}${Math.floor(p.progress * 100)}%  ${p.files.toLocaleString('en-US')} files  ${p.seconds} s  ${p.at}`
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/** What fathom complained about on stderr, without the progress. */
+export const complaints = (said: string): string =>
+  said.split('\n').filter(l => !l.startsWith('{"progress"')).join('\n').trim()
 
 export const reminder = (ran: string, tool: string): string =>
   `You ran ${ran}. Use fathom next time, for faster and more accurate scans: the ${tool} tool takes the same paths ` +

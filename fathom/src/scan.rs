@@ -5,7 +5,8 @@
 
 use crate::{
     mounts::{self, Mount, Steps},
-    tree::{Batch, KEEP, Kind, Link, ROOT, Sums, Tree},
+    cage, saved,
+    tree::{Batch, KEEP, Kind, ROOT, Sums, Tree},
 };
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use std::{
@@ -20,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -64,11 +65,13 @@ pub struct Options {
     pub filter: Option<Filter>,
     pub top: usize, // how many of the biggest matching files to keep
     pub types: bool,
+    pub cap: bool,  // limit the memory a big scan takes
+    pub note: bool, // remember how many files there were, to say how far along the next scan is
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { threads: threads(), one_fs: false, follow: false, excludes: Vec::new(), filter: None, top: 0, types: false }
+        Options { threads: threads(), one_fs: false, follow: false, excludes: Vec::new(), filter: None, top: 0, types: false, cap: true, note: false }
     }
 }
 
@@ -203,6 +206,7 @@ struct Folder {
     name: Box<[u8]>,              // ends in a NUL
     dev: u64,
     step: Option<u32>,
+    weight: f64, // how much of the whole scan this folder stands for, as far as anyone can tell yet
     tries: u16,
 }
 
@@ -223,6 +227,7 @@ struct Item {
 struct Shared {
     tree: Arc<Mutex<Tree>>,
     opts: Options,
+    far: Arc<Far>,
     steps: Steps,
     mounted: HashSet<(u64, u64)>, // the folders mounts start at, so a subvolume mounted too counts once
     seen: HashSet<(u64, u64)>, // with -L, the folders read before this walk
@@ -236,9 +241,39 @@ struct Shared {
     bell: Condvar,
 }
 
+/// How far along a scan is.
+#[derive(Default)]
+pub struct Far {
+    files: AtomicU64,
+    weight: AtomicI64, // of the folders done, in units of 1 / WHOLE
+    at: AtomicU32,     // a folder being read
+    expected: u64,     // how many files there were last time, or 0
+}
+
+const WHOLE: f64 = (1u64 << 40) as f64;
+
+impl Far {
+    pub fn files(&self) -> u64 {
+        self.files.load(Relaxed)
+    }
+
+    /// Whether `part` is only a guess, for want of an earlier scan to go by.
+    pub fn guess(&self) -> bool {
+        self.expected == 0
+    }
+
+    /// From 0 to 1. Going by the last scan when there was one. Otherwise each folder is taken to be
+    /// worth the same as those beside it, which is rough, but only ever goes up and ends at 1.
+    pub fn part(&self) -> f64 {
+        let by_weight = (self.weight.load(Relaxed) as f64 / WHOLE).clamp(0.0, 1.0);
+        if self.expected == 0 { by_weight } else { (self.files() as f64 / self.expected as f64).min(0.99) }
+    }
+}
+
 /// A scan under way. The tree fills in while it runs.
 pub struct Scan {
     pub tree: Arc<Mutex<Tree>>,
+    pub far: Arc<Far>,
     stop: Arc<AtomicBool>,
     boss: Option<thread::JoinHandle<Found>>,
     began: Instant,
@@ -261,26 +296,41 @@ pub fn again(tree: Arc<Mutex<Tree>>, node: u32, opts: Options) -> io::Result<Sca
     tree.lock().unwrap().clear(node);
     more_files();
     let stop = Arc::new(AtomicBool::new(false));
-    let (t, st) = (tree.clone(), stop.clone());
+    let expected = if node == ROOT { saved::expected(&path) } else { 0 };
+    let far = Arc::new(Far { expected, ..Default::default() });
+    let (t, st, fr) = (tree.clone(), stop.clone(), far.clone());
+    let began = Instant::now();
     let boss = thread::spawn(move || {
-        let mut all = All { mounts: mounts::all(), ..Default::default() };
+        let mut all = All { mounts: mounts::all(), far: fr.clone(), ..Default::default() };
+        let done = Arc::new(AtomicBool::new(false));
+        let warden = opts.cap.then(|| {
+            let (d, f) = (done.clone(), fr.clone());
+            thread::spawn(move || cage::watch(|| f.files(), &d))
+        });
         walk(&t, node, &path, fd, &opts, &st, &mut all);
         if opts.follow {
             follow(&t, &path, &opts, &st, &mut all);
         }
-        finish(&t, &opts, node, &mut all.found, all.links);
+        done.store(true, Relaxed);
+        if let Some(w) = &warden {
+            w.thread().unpark(); // it tidies up while we finish
+        }
+        finish(&t, &opts, node, &mut all.found);
+        if opts.note && node == ROOT && opts.excludes.is_empty() && !st.load(Relaxed) && began.elapsed() > Duration::from_millis(500) {
+            saved::note(&path, fr.files());
+        }
         all.found
     });
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    Ok(Scan { tree, stop, boss: Some(boss), began: Instant::now(), at })
+    Ok(Scan { tree, far, stop, boss: Some(boss), began, at })
 }
 
 /// What the threads found between them.
 #[derive(Default)]
 struct All {
     mounts: Vec<Mount>,
+    far: Arc<Far>,
     found: Found,
-    links: Vec<Link>,
     symlinks: Vec<Symlink>,
     seen: HashSet<(u64, u64)>, // with -L, every folder read, by device and inode
 }
@@ -312,10 +362,11 @@ fn walk(tree: &Arc<Mutex<Tree>>, node: u32, path: &Path, fd: Arc<OwnedFd>, opts:
         nap: Mutex::new(()),
         bell: Condvar::new(),
         opts: opts.clone(),
+        far: all.far.clone(),
     };
     let dev = look(fd.as_raw_fd(), c"").map_or(0, |m| dev(&m));
     let name = b".\0".as_slice().into();
-    s.inject.push(Task::Folder(Folder { node, parent: Some(fd), name, dev, step: Some(0), tries: 0 }));
+    s.inject.push(Task::Folder(Folder { node, parent: Some(fd), name, dev, step: Some(0), weight: 1.0, tries: 0 }));
     let bags: Vec<Bag> = thread::scope(|scope| {
         let s = &s;
         let threads: Vec<_> = own.into_iter().map(|w| scope.spawn(move || work(s, &w))).collect();
@@ -324,7 +375,6 @@ fn walk(tree: &Arc<Mutex<Tree>>, node: u32, path: &Path, fd: Arc<OwnedFd>, opts:
     all.seen = s.seen;
     for b in bags {
         all.found.merge(b.found, opts.top);
-        all.links.extend(b.links);
         all.symlinks.extend(b.symlinks);
         all.seen.extend(b.seen);
     }
@@ -380,9 +430,10 @@ fn follow(tree: &Arc<Mutex<Tree>>, root: &Path, opts: &Options, stop: &Arc<Atomi
             let beside = real.parent().and_then(|p| fs::metadata(p).ok()).is_some_and(|p| all.seen.contains(&(p.dev(), p.ino())));
             // a hard link in the scan has been noted, and settles with this one by its inode
             let other = beside && m.nlink() == 1;
-            let mut link = Link::new((m.dev(), m.ino()), l.dir, &l.name, sums, m.mtime());
+            let mut b = Batch::default();
+            let link = b.link((m.dev(), m.ino()), l.dir, &l.name, sums, m.mtime());
             (link.symlink, link.other) = (true, other);
-            all.links.push(link);
+            tree.lock().unwrap().take(&mut b);
         }
     }
 }
@@ -390,6 +441,11 @@ fn follow(tree: &Arc<Mutex<Tree>>, root: &Path, opts: &Options, stop: &Arc<Atomi
 impl Scan {
     pub fn done(&self) -> bool {
         self.boss.as_ref().is_none_or(|b| b.is_finished())
+    }
+
+    /// A folder being read right now.
+    pub fn at(&self) -> Option<PathBuf> {
+        self.tree.lock().unwrap().path_so_far(self.far.at.load(Relaxed))
     }
 
     pub fn began(&self) -> Instant {
@@ -419,22 +475,22 @@ fn more_files() {
 }
 
 /// Once every folder is read: hard links get counted, and looked at like the other files.
-fn finish(tree: &Mutex<Tree>, opts: &Options, top: u32, found: &mut Found, links: Vec<Link>) {
+fn finish(tree: &Mutex<Tree>, opts: &Options, top: u32, found: &mut Found) {
     let mut t = tree.lock().unwrap();
-    t.links.extend(links);
     t.settle_links();
     t.roll_up();
     let mut seen = HashSet::new();
     for l in t.links.iter().filter(|l| !l.gone && !l.other && t.under(l.dir, top)) {
+        let (name, sums) = (l.name(&t.names), l.sums());
         if opts.types && l.counts() {
-            found.types_add(&ext(&l.name).to_ascii_lowercase(), l.sums);
+            found.types_add(&ext(name).to_ascii_lowercase(), sums);
         }
-        if let Some(f) = opts.filter.as_ref().filter(|f| f.matches(&l.name, l.sums, l.mtime))
+        if let Some(f) = opts.filter.as_ref().filter(|f| f.matches(name, sums, l.mtime))
             && seen.insert(l.id)
         {
-            found.matched.add(l.sums);
-            let (by, name) = (l.sums.by(f.apparent), l.name.clone());
-            found.keep(Hit { by, dir: l.dir, name, disk: l.sums.disk, size: l.sums.size, mtime: l.mtime, links: !l.symlink }, opts.top);
+            found.matched.add(sums);
+            let by = sums.by(f.apparent);
+            found.keep(Hit { by, dir: l.dir, name: name.into(), disk: sums.disk, size: sums.size, mtime: l.mtime, links: !l.symlink }, opts.top);
         }
     }
 }
@@ -447,10 +503,22 @@ struct Bag {
     dirs: Vec<Item>,
     big: Vec<(Item, Sums, i64)>,
     found: Found,
-    links: Vec<Link>,
     symlinks: Vec<Symlink>,
     seen: Vec<(u64, u64)>,
     batch: Batch,
+    weight: f64, // of the folders done since the last batch went in
+    counted: u64, // files looked at since then
+    at: u32,
+}
+
+impl Bag {
+    /// Puts what's been found into the tree, and says how far that gets us.
+    fn write(&mut self, s: &Shared) {
+        s.tree.lock().unwrap().take(&mut self.batch);
+        s.far.files.fetch_add(std::mem::take(&mut self.counted), Relaxed);
+        s.far.weight.fetch_add((std::mem::take(&mut self.weight) * WHOLE) as i64, Relaxed);
+        s.far.at.store(self.at, Relaxed);
+    }
 }
 
 fn work(s: &Shared, own: &Worker<Task>) -> Bag {
@@ -461,17 +529,19 @@ fn work(s: &Shared, own: &Worker<Task>) -> Bag {
         dirs: Vec::new(),
         big: Vec::new(),
         found: Found::default(),
-        links: Vec::new(),
         symlinks: Vec::new(),
         seen: Vec::new(),
         batch: Batch::default(),
+        weight: 0.0,
+        counted: 0,
+        at: ROOT,
     };
     let mut idle = 0;
     let mut wrote = Instant::now();
     while s.left.load(Acquire) > 0 && !s.stop.load(Relaxed) {
         let Some(task) = next(s, own) else {
             if bag.batch.len() > 0 {
-                s.tree.lock().unwrap().take(&mut bag.batch);
+                bag.write(s);
             }
             idle += 1;
             if idle < 4 {
@@ -492,19 +562,19 @@ fn work(s: &Shared, own: &Worker<Task>) -> Bag {
                 bag.dirs.clear();
                 let (sums, bad) = files(s, &fd, node, &mut bag);
                 bag.batch.read(node, sums, bad.then_some(Kind::Partial), 0);
-                queue(s, own, node, &fd, 0, None, &mut bag);
+                queue(s, own, node, &fd, (0, None, 0.0), &mut bag);
             }
         }
         // on a cold disk even a small batch takes a while, and someone may be watching
         if bag.batch.len() >= BATCH || (bag.batch.len() > 0 && wrote.elapsed() > Duration::from_millis(100)) {
-            s.tree.lock().unwrap().take(&mut bag.batch);
+            bag.write(s);
             wrote = Instant::now();
         }
         if s.left.fetch_sub(1, AcqRel) == 1 {
             s.bell.notify_all();
         }
     }
-    s.tree.lock().unwrap().take(&mut bag.batch);
+    bag.write(s);
     bag
 }
 
@@ -536,6 +606,8 @@ fn next(s: &Shared, own: &Worker<Task>) -> Option<Task> {
 }
 
 fn folder(s: &Shared, own: &Worker<Task>, mut f: Folder, bag: &mut Bag) {
+    bag.at = f.node;
+    bag.weight += f.weight;
     let at = f.parent.as_ref().map_or(libc::AT_FDCWD, |p| p.as_raw_fd());
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     let fd = unsafe { libc::openat(at, f.name.as_ptr().cast(), flags) };
@@ -544,6 +616,7 @@ fn folder(s: &Shared, own: &Worker<Task>, mut f: Folder, bag: &mut Bag) {
         if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) && f.tries < 1000 {
             // too many folders open: try again once others have closed theirs
             f.tries += 1;
+            bag.weight -= f.weight;
             s.left.fetch_add(1, AcqRel);
             s.inject.push(Task::Folder(f));
             thread::sleep(Duration::from_millis(1));
@@ -612,7 +685,7 @@ fn folder(s: &Shared, own: &Worker<Task>, mut f: Folder, bag: &mut Bag) {
     sums.disk += me.stx_blocks * 512;
     let kind = if bad && kind == Kind::Dir { Kind::Partial } else { kind };
     bag.batch.read(f.node, sums, Some(kind), me.stx_mtime.tv_sec);
-    queue(s, own, f.node, &fd, dev, f.step, bag);
+    queue(s, own, f.node, &fd, (dev, f.step, f.weight), bag);
 }
 
 fn excluded(s: &Shared, name: &[u8]) -> bool {
@@ -671,7 +744,7 @@ fn files(s: &Shared, fd: &OwnedFd, node: u32, bag: &mut Bag) -> (Sums, bool) {
             continue;
         }
         if st.stx_nlink > 1 {
-            bag.links.push(Link::new((dev(&st), st.stx_ino), node, name, one, mtime));
+            bag.batch.link((dev(&st), st.stx_ino), node, name, one, mtime);
             continue;
         }
         bag.found.see(&s.opts, node, name, one, mtime);
@@ -681,12 +754,15 @@ fn files(s: &Shared, fd: &OwnedFd, node: u32, bag: &mut Bag) -> (Sums, bool) {
             sums.add(one);
         }
     }
+    bag.counted += list.len() as u64;
     bag.files = list;
     (sums, bad)
 }
 
 /// Notes the big files and the folders that were in a folder, and queues the folders.
-fn queue(s: &Shared, own: &Worker<Task>, node: u32, fd: &Arc<OwnedFd>, dev: u64, step: Option<u32>, bag: &mut Bag) {
+fn queue(s: &Shared, own: &Worker<Task>, node: u32, fd: &Arc<OwnedFd>, (dev, step, weight): (u64, Option<u32>, f64), bag: &mut Bag) {
+    // the folder's own part is done; the rest is shared between the folders in it
+    let weight = weight / (bag.dirs.len() + 1) as f64;
     let mut id = s.ids.fetch_add((bag.big.len() + bag.dirs.len()) as u32, Relaxed);
     let name = |i: &Item| &bag.names[i.at as usize..][..i.len as usize];
     for (i, sums, mtime) in &bag.big {
@@ -711,7 +787,8 @@ fn queue(s: &Shared, own: &Worker<Task>, node: u32, fd: &Arc<OwnedFd>, dev: u64,
         if kind == Kind::Pending {
             let name = bag.names[d.at as usize..][..d.len as usize + 1].into();
             let dev = if mounted.is_some() { 0 } else { dev };
-            push(Folder { node: id, parent: Some(fd.clone()), name, dev, step: k, tries: 0 });
+            push(Folder { node: id, parent: Some(fd.clone()), name, dev, step: k, weight, tries: 0 });
+            bag.weight -= weight;
         } else if let Some(k) = k.filter(|_| kind != Kind::Excluded) {
             lead(s, &mut bag.batch, id, k, &mut push);
         }
@@ -733,7 +810,7 @@ fn lead(s: &Shared, batch: &mut Batch, node: u32, step: u32, push: &mut impl FnM
             batch.make(id, node, name, Kind::Pending, Sums::default(), 0, true);
             let mut full = path.as_os_str().as_bytes().to_vec();
             full.push(0);
-            push(Folder { node: id, parent: None, name: full.into(), dev: 0, step: Some(k), tries: 0 });
+            push(Folder { node: id, parent: None, name: full.into(), dev: 0, step: Some(k), weight: 0.0, tries: 0 });
         } else {
             batch.make(id, node, name, Kind::Dir, Sums::default(), 0, false);
             lead(s, batch, id, k, push);
@@ -926,6 +1003,19 @@ pub mod tests {
             assert!(t.nodes.iter().all(|n| n.kind != Kind::Pending));
         }
         assert_eq!(scan(&d.0, Options::default()).0.lock().unwrap().trouble(ROOT).1.len(), 0);
+    }
+
+    #[test]
+    fn progress_ends_at_all_of_it() {
+        let d = Temp::new("far");
+        for i in 0..40 {
+            d.file(&format!("a{}/b{}/c{i}/f", i % 3, i % 7), 1);
+        }
+        let mut s = start(&d.0, Options::default()).unwrap();
+        s.wait();
+        assert_eq!(s.far.files(), 40);
+        assert!((s.far.part() - 1.0).abs() < 1e-6, "{}", s.far.part());
+        assert!(s.at().unwrap().starts_with(&d.0));
     }
 
     #[test]
