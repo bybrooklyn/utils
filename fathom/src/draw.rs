@@ -1,5 +1,5 @@
 //! Drawing: ncdu's layout (the size, a bar, the name, a line each and nothing wasted) in lealand's
-//! colours. A bar's colour says how much of the folder it is, so what matters stands out.
+//! colours. A bar's colour says how much of the folder it is, and its length says the same.
 
 use crate::{
     text::{self, fit, fit_end, pct, thousands},
@@ -21,43 +21,32 @@ mod pal {
     pub const LINK: Color = Rgb(0x7b, 0xc4, 0xb8);
     pub const DIM: Color = Rgb(0x86, 0x94, 0x82); // sage
     pub const FAINT: Color = Rgb(0x5d, 0x66, 0x5a);
-    pub const TRACK: Color = Rgb(0x33, 0x3a, 0x33); // what a bar leaves empty
+    pub const TRACK: Color = Rgb(0x33, 0x3a, 0x33); // the rules
     pub const AMBER: Color = Rgb(0xe0, 0xa8, 0x5c);
     pub const ROSE: Color = Rgb(0xe0, 0x8a, 0x9a);
     pub const SEL: Color = Rgb(0x22, 0x30, 0x25); // the selected row
 }
 
-const KEYS: [(&str, &str); 24] = [
-    ("up, k", "Move cursor up (ctrl: five at a time)"),
-    ("down, j", "Move cursor down"),
-    ("right/enter", "Open selected directory"),
-    ("left, <, h", "Open parent directory"),
-    ("backspace", "Back to where you were before"),
-    ("tab", "Biggest files here, then space by extension"),
-    ("/", "Filter by name (tab keeps it, esc clears it)"),
-    ("n", "Sort by name (ascending/descending)"),
-    ("s", "Sort by size (ascending/descending)"),
-    ("C", "Sort by items (ascending/descending)"),
-    ("M", "Sort by time changed (ascending/descending)"),
-    ("space", "Mark for d and D (esc clears the marks)"),
-    ("d", "Move to the trash, asking first"),
-    ("D", "Move to the trash without asking"),
-    ("ctrl z", "Put the last ones trashed back"),
-    ("a", "Toggle between apparent size and disk usage"),
-    ("g", "Show percentage and/or graph"),
-    ("c", "Toggle display of child item counts"),
-    ("m", "Toggle display of the time changed"),
-    ("i", "Show information about selected item"),
-    ("r", "Recalculate the current directory"),
-    ("q", "Quit"),
+const KEYS: [(&str, &str); 19] = [
+    ("↑ ↓  j k", "move (with ctrl, five at a time)"),
+    ("→  enter  l", "open a folder"),
+    ("←  h", "up a folder"),
+    ("backspace", "back to where you were"),
+    ("tab", "biggest files in here, then space by extension"),
+    ("/", "show only some names (tab keeps it, esc clears it)"),
+    ("s n C M", "sort by size, name, items or time changed"),
+    ("space", "mark, for d and D"),
+    ("d  D", "move to the trash, D without asking"),
+    ("ctrl z", "put the last ones back"),
+    ("i", "more about this one"),
+    ("a", "space on disk, or length of the contents"),
+    ("g c m", "show or hide bars and shares, items, time changed"),
+    ("r", "scan this folder again"),
+    ("q", "quit"),
     ("", ""),
-    ("", "! can't be read    . something in it can't be"),
-];
-const FLAGS: [(&str, &str); 4] = [
-    ("", "< excluded         > another filesystem or left out"),
-    ("", "@ symbolic link    H hard link, counted once"),
-    ("", "e empty directory  * marked"),
-    ("", "Trashing frees nothing until the trash is emptied"),
+    ("!  .", "can't be read, or something in it can't"),
+    ("@  H", "symlink, or a hard link (counted once)"),
+    ("<  >  e", "excluded, another filesystem, empty"),
 ];
 
 /// A size lined up the way ncdu writes it, "  2.9 MiB", always nine wide, with the unit quieter
@@ -70,7 +59,7 @@ fn size(n: u64, color: Color) -> Vec<Span<'static>> {
         i += 1;
     }
     let num = if i == 0 { format!("{n:>5}") } else { format!("{f:>5.1}") };
-    vec![num.fg(color).bold(), format!(" {:<3}", UNITS[i]).fg(if color == pal::TEXT { pal::DIM } else { color })]
+    vec![num.fg(color), format!(" {:<3}", UNITS[i]).fg(if color == pal::TEXT { pal::DIM } else { color })]
 }
 
 impl App {
@@ -101,7 +90,7 @@ impl App {
         f.render_widget(Paragraph::new(self.footer(w)), line(h - 1));
         match self.mode {
             Mode::Help => {
-                let all = KEYS.iter().chain(&FLAGS);
+                let all = KEYS.iter();
                 let lines: Vec<Line> = all
                     .map(|(k, what)| match k.is_empty() {
                         true => Line::from(format!("  {what}").fg(pal::DIM)),
@@ -112,7 +101,7 @@ impl App {
                 self.help_scroll = self.help_scroll.min(lines.len().saturating_sub(room));
                 let more = self.help_scroll + room < lines.len();
                 let foot = if more { " up and down scroll, any other key closes " } else { " any key closes this window " };
-                window(f, " fathom help ", foot, lines.into_iter().skip(self.help_scroll).collect());
+                window(f, " keys ", foot, lines.into_iter().skip(self.help_scroll).collect());
             }
             Mode::Info => window(f, " Item info ", " any key closes this window ", self.info()),
             Mode::Confirm => {
@@ -133,18 +122,19 @@ impl App {
 
     /// The folder's totals, and how the scan is going.
     fn status(&self) -> Line<'static> {
-        let items = self.total.files + u64::from(self.dirs);
+        // the scan's own count while it runs, which is ahead of the totals
+        let files = self.scan.as_ref().filter(|_| self.whole && self.dir == ROOT).map_or(0, |s| s.far.files()).max(self.total.files);
         let mut v = size(self.total.by(self.apparent), pal::TEXT);
         v.push(if self.apparent { " apparent" } else { "" }.fg(pal::DIM));
-        v.push(format!("   {} items   ", thousands(items)).fg(pal::DIM));
+        v.push(format!("   {} ", text::count(files, "file")).fg(pal::DIM));
         v.push(match &self.scan {
             Some(s) => {
                 const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
                 let t = s.began().elapsed();
                 let about = if s.far.guess() { "~" } else { "" };
-                format!("{} {about}{}  {:.1} s ", SPIN[t.as_millis() as usize / 100 % 8], pct(s.far.part()), t.as_secs_f64()).fg(pal::AMBER)
+                format!("  {} {about}{}  {:.1} s ", SPIN[t.as_millis() as usize / 100 % 8], pct(s.far.part()), t.as_secs_f64()).fg(pal::AMBER)
             }
-            None => format!("{:.1} s ", self.took.as_secs_f64()).fg(pal::FAINT),
+            None => "".into(),
         });
         Line::from(v)
     }
@@ -215,33 +205,34 @@ impl App {
                 View::Files => "No files of 1 MiB or more",
                 _ => "Empty directory",
             };
-            let mut v: Vec<Line> = self.rows.iter().map(|_| self.row(0, w, (1, 1))).collect();
+            let mut v: Vec<Line> = self.rows.iter().map(|_| self.row(0, w, 1)).collect();
             v.push(Line::from(format!("  {say}").fg(pal::DIM)));
             return v;
         }
-        // bars are against the biggest here, and shares are of the whole folder; mid-scan the rows
-        // can be ahead of the folder's total
+        // mid-scan the rows can be ahead of the folder's total
         let by = |r: &Row| r.sums.by(self.apparent);
         let most = self.rows.iter().map(by).max().unwrap_or(0).max(1);
         let whole = self.total.by(self.apparent).max(most);
-        (self.scroll..(self.scroll + rows).min(self.rows.len())).map(|i| self.row(i, w, (most, whole))).collect()
+        (self.scroll..(self.scroll + rows).min(self.rows.len())).map(|i| self.row(i, w, whole)).collect()
     }
 
-    fn row(&self, i: usize, w: usize, (most, whole): (u64, u64)) -> Line<'static> {
+    fn row(&self, i: usize, w: usize, whole: u64) -> Line<'static> {
         let r = &self.rows[i];
         let by = r.sums.by(self.apparent);
         let marked = self.marked.contains(&r.key);
-        let share = by as f64 / whole as f64;
+        // no shares until there is a total to have a share of
+        let early = self.scan.is_some() && self.total.by(self.apparent) == 0;
+        let share = if early { 0.0 } else { by as f64 / whole as f64 };
         // big things warm, small things quiet
         let heat = match share {
             _ if self.view == View::Types || self.view == View::Files => pal::LINK,
-            s if s >= 0.4 => pal::ROSE,
-            s if s >= 0.15 => pal::AMBER,
+            s if s >= 0.25 => pal::AMBER,
             s if s >= 0.01 => pal::DIR,
             _ => pal::FAINT,
         };
         let quiet = by == 0 || r.kind.skipped().is_some();
-        let mut v = vec![match (marked, r.flag) {
+        let here = if i == self.sel { "▎" } else { " " }.fg(pal::DIR);
+        let mut v = vec![here, match (marked, r.flag) {
             (true, _) => "• ".fg(pal::AMBER),
             (_, c @ ('!' | '.')) => format!("{c} ").fg(pal::ROSE),
             (_, '@' | 'H') => format!("{} ", r.flag).fg(pal::LINK),
@@ -255,16 +246,14 @@ impl App {
         v.push("  ".into());
         let bar_w = (w / 6).clamp(8, 28);
         if self.graph != Graph::Share && self.graph != Graph::None && w >= 40 {
-            // a thin line, to half a cell
-            let halves = if r.up { 0 } else { (by as f64 / most as f64 * (bar_w * 2) as f64).round() as usize };
-            let line = "━".repeat(halves / 2) + if halves % 2 == 1 { "╸" } else { "" };
-            let left = bar_w - halves.div_ceil(2);
-            v.push(line.fg(heat));
-            v.push(if r.up { " " } else { "─" }.repeat(left).fg(pal::TRACK));
+            // the same share the percentage says; anything over 1% gets some of it
+            let halves = if r.up { 0 } else { ((share * (bar_w * 2) as f64).round() as usize).max(usize::from(share >= 0.01)).min(bar_w * 2) };
+            v.push(("━".repeat(halves / 2) + if halves % 2 == 1 { "╸" } else { "" }).fg(heat));
+            v.push(" ".repeat(bar_w - halves.div_ceil(2)).into());
             v.push("  ".into());
         }
         if self.graph != Graph::Bar && self.graph != Graph::None && w >= 40 {
-            let s = if r.up { String::new() } else { pct(share) };
+            let s = if r.up || early { String::new() } else { pct(share) };
             v.push(format!("{s:>4}  ").fg(heat));
         }
         if self.counts {
@@ -280,7 +269,8 @@ impl App {
         let name = if self.view == View::Files { fit(&fit_end(&label, room), room) } else { fit(&label, room) };
         v.push(match r.dir {
             _ if marked => name.fg(pal::AMBER),
-            _ if r.up || r.kind.skipped().is_some() => name.fg(pal::FAINT),
+            _ if r.up => name.fg(pal::DIM),
+            _ if r.kind.skipped().is_some() => name.fg(pal::FAINT),
             true => name.fg(pal::DIR).bold(),
             false if r.flag == '@' => name.fg(pal::LINK),
             false => name.fg(pal::TEXT),
@@ -300,11 +290,8 @@ impl App {
             return Line::from(fit(&format!(" {n} marked, {}   d trashes   esc clears", text::human(all)), w).fg(pal::AMBER));
         }
         if let Some(s) = self.scan.as_ref().filter(|_| self.mode == Mode::Browse) {
-            let (files, t) = (s.far.files(), s.began().elapsed().as_secs_f64());
-            let left = format!(" {}   {} a second   ", text::count(files, "file"), thousands((files as f64 / t.max(0.1)) as u64));
             let at = s.at().map(|p| text::tilde(&p)).unwrap_or_default();
-            let at = fit_end(&at, w.saturating_sub(text::width(&left) + 1));
-            return Line::from(vec![fit(&left, text::width(&left).min(w)).fg(pal::DIM), at.fg(pal::FAINT)]);
+            return Line::from(vec![" scanning ".fg(pal::DIM), fit_end(&at, w.saturating_sub(11)).fg(pal::FAINT)]);
         }
         let keys: &[(&str, &str)] = match self.mode {
             Mode::Filter => &[("enter", "open"), ("tab", "keep"), ("esc", "clear")],

@@ -110,7 +110,7 @@ pub struct App {
     pub apparent: bool,
     pub scan: Option<Scan>,
     pub took: Duration, // the last whole scan
-    whole: bool,        // the scan under way is of everything, not one folder again
+    pub whole: bool,        // the scan under way is of everything, not one folder again
     rolled: Instant,
     roll_cost: Duration,
     pub dir: u32,
