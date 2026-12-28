@@ -1,0 +1,21 @@
+[package]
+name = "fathom"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "fathom: a fast disk usage scanner, as a TUI and as read-only commands for agents"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+crossbeam-deque = "0.8"
+libc = "0.2"
+ratatui = "0.30"
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
