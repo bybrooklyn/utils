@@ -2,6 +2,8 @@
 
 Where the disk space went. fathom scans a folder on many threads at once and shows it biggest first, to walk around in while it's still counting. The same scanner answers questions from the command line, as text or as JSON, for agents, and a [mod](mod/) makes it a tool in Claude Code. Claude Opus 5.6 wrote it.
 
+<img alt="fathom in /usr" src="screenshot.png" width="700">
+
 My home folder, 7 million files on btrfs, takes about 1.1 seconds when the kernel already has it in its cache. `ncdu -t 16` takes about 2 there, and plain `ncdu` uses one thread. The first scan after a while has to read the disk, and takes much longer.
 
 ## Looking around
@@ -14,7 +16,7 @@ The keys are ncdu's, with a few more:
 
 - **← →** (or h l) go up a folder or into one, **↑ ↓** (or k j) move, **backspace** goes back
 - **n s C M** sort by name, size, items or time changed, and again for the other way round
-- **g** shows bars, percentages or both, **c** counts items, **m** shows when things changed, **a** switches between disk usage and apparent size, **i** says more about one item
+- **g** shows bars, percentages, both or neither, **c** counts items, **m** shows when things changed, **a** switches between disk usage and apparent size, **i** says more about one item
 - **tab** switches between folders, the biggest files in here, and space by extension
 - **/** shows only names with what you type in them, **r** scans this folder again
 - **space** marks, **d** moves the marked ones (or the one under the cursor) to the trash after a y/n, **D** does it without asking, **ctrl z** puts them back

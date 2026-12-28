@@ -206,7 +206,7 @@ impl App {
             view: View::Folders,
             sort: Sort::Size,
             backwards: false,
-            graph: Graph::Bar,
+            graph: Graph::Both,
             counts: false,
             times: false,
             mode: Mode::Browse,
@@ -623,10 +623,10 @@ impl App {
             KeyCode::Char('m') => self.times = !self.times,
             KeyCode::Char('g') => {
                 self.graph = match self.graph {
+                    Graph::Both => Graph::Bar,
                     Graph::Bar => Graph::Share,
-                    Graph::Share => Graph::Both,
-                    Graph::Both => Graph::None,
-                    Graph::None => Graph::Bar,
+                    Graph::Share => Graph::None,
+                    Graph::None => Graph::Both,
                 }
             }
             KeyCode::Char('i') if self.rows.get(self.sel).is_some_and(|r| !r.up) => self.mode = Mode::Info,
@@ -660,7 +660,7 @@ impl App {
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::ScrollDown => self.step(3),
             MouseEventKind::Down(MouseButton::Left) if matches!(self.mode, Mode::Browse | Mode::Filter) => {
-                if let Some(&(.., d)) = self.crumbs.iter().find(|c| m.row + 1 == self.body_top && (c.0..c.1).contains(&m.column)) {
+                if let Some(&(.., d)) = self.crumbs.iter().find(|c| m.row == 0 && (c.0..c.1).contains(&m.column)) {
                     if d != self.dir || self.view != View::Folders {
                         self.go(d, None);
                     }
@@ -957,7 +957,7 @@ mod tests {
         let (_d, mut app) = sample("tui-walk");
         let s = settle(&mut app);
         assert_eq!(labels(&app), ["big", "mid", "tiny"]);
-        assert!(s.contains("] /big") && s.contains("  3.0 MiB [####"), "{s}");
+        assert!(s.contains("big/") && s.contains("  3.0 MiB  ━━━━"), "{s}");
         press(&mut app, "→");
         settle(&mut app);
         assert_eq!(labels(&app), ["..", "movie.mkv", "notes.txt"]);
