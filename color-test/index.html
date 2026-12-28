@@ -1,0 +1,68 @@
+<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Colour test</title>
+<style>
+body{margin:0;background:#1a1816;color:#ece6dc;font:17px/1.55 Inter,'Noto Sans',system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:36px 20px 80px}h1{font-size:26px;margin:0 0 10px}h2{font-size:20px;margin:36px 0 8px}
+p{margin:0 0 12px;color:#cfc7ba}button{font:inherit;color:#fff;background:#443c34;border:0;border-radius:14px;padding:10px 18px;cursor:pointer}
+button:hover{background:#564b40}button:focus-visible{outline:3px solid #fff;outline-offset:2px}.go{background:#ece6dc;color:#1a1816;font-weight:600}.go:hover{background:#fff}
+canvas{display:block;margin:14px auto;cursor:pointer;max-width:100%}.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin:12px 0}
+.bar{height:6px;background:#38322c;border-radius:3px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:#ece6dc}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:18px}.big{font-size:44px;font-weight:700;text-align:center;margin:6px 0}
+.shot{border-radius:14px;padding:16px;font-size:15px}.shot div{padding:3px 8px;white-space:nowrap;overflow:hidden}.shot code{font:14px 'JetBrains Mono',monospace}
+table{border-collapse:collapse;margin:10px 0}td,th{padding:6px 18px 6px 0;text-align:left}[hidden]{display:none!important}.on{outline:3px solid #fff}
+</style><main>
+<section id="a"><h1>Which colours look the same to you?</h1>
+<p>You will see a square full of grey dots. Somewhere in it, a round patch has a slightly different colour. Click the quarter it is in. If you see nothing, press "I see nothing". Seeing nothing is a normal answer here, not a mistake.</p>
+<p>It gets harder until you can only guess. About 2 minutes. Turn off Night Light and any colour filter first, and keep the screen at its usual brightness.</p>
+<p>This is a rough test on a normal screen. It is not a doctor's test. Nothing leaves this computer.</p><button class="go" id="start">Start</button></section>
+<section id="b" hidden><div class="bar"><i id="pr"></i></div><canvas id="c" width="560" height="560" aria-label="Dots with a hidden patch in one quarter"></canvas>
+<div class="row"><button id="none">I see nothing (space)</button></div><p style="text-align:center">Keys: 1 top left, 2 top right, 3 bottom left, 4 bottom right</p></section>
+<section id="r" hidden><h1 id="ti"></h1><p id="tx"></p><table id="tb"></table>
+<h2>Is that right? Compare these two</h2><p>1 is what most people see. 2 is what the test thinks you see. If it is right, both look the same to you.</p><div class="pair" id="p1"></div>
+<div class="row" id="same"><button data-s="same">They look the same</button><button data-s="little">Slightly different</button><button data-s="clear">Clearly different</button></div>
+<h2>Which one is easiest to read for you?</h2><p>Look at three things: do you see at once which step failed, which lines were added, and which were removed?</p><div class="pair" id="p2"></div>
+<h2>Your result in one line</h2><p><code id="out"></code></p><button id="again">Do it again</button></section></main>
+<script>
+const $=i=>document.getElementById(i),q=new URLSearchParams(location.search);
+const M=[[17.8824,43.5161,4.11935],[3.45565,27.1554,3.86714],[.0299566,.184309,1.46709]];
+const inv3=m=>{const[a,b,c]=m[0],[d,e,f]=m[1],[g,h,i]=m[2],D=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);return[[e*i-f*h,c*h-b*i,b*f-c*e],[f*g-d*i,a*i-c*g,c*d-a*f],[d*h-e*g,b*g-a*h,a*e-b*d]].map(r=>r.map(x=>x/D))};
+const mul=(m,v)=>m.map(r=>r[0]*v[0]+r[1]*v[1]+r[2]*v[2]),W=inv3(M);
+const enc=c=>{c=Math.min(1,Math.max(0,c));return 255*(c<=.0031308?12.92*c:1.055*c**(1/2.4)-.055)},dec=c=>(c/=255)<=.04045?c/12.92:((c+.055)/1.055)**2.4;
+const css=v=>`rgb(${v.map(x=>enc(x).toFixed(1)).join(' ')})`;
+// a patch that only one kind of cone can tell from the grey; sign alternates
+const BASE=.3,LO=.7,HI=1.3,cone=(k,c,b)=>{const g=mul(M,[b,b,b]);g[k]*=1+c;return mul(W,g)};
+const fits=(k,c)=>[LO*BASE,HI*BASE].every(b=>[c,-c].every(s=>cone(k,s,b).every(x=>x>=0&&x<=1)));
+const MAX=[0,1,2].map(k=>{let c=.95;while(!fits(k,c))c-=.002;return c});
+const N=14,names=['red','green','blue'];let runs,t,sim=q.get('self');
+const fresh=()=>[0,1,2].map(k=>({k,c:MAX[k],ok:0,step:.55,rev:[],dir:0,n:0,atmax:0,miss:0}));
+function next(){const live=runs.filter(r=>r.n<N&&!(r.atmax>=4&&r.miss>=4));if(!live.length)return done();
+ const r=live[Math.floor(Math.random()*live.length)];t={r,where:Math.floor(Math.random()*4),sign:Math.random()<.5?1:-1};$('pr').style.width=100*runs.reduce((a,r)=>a+r.n,0)/(3*N)+'%';draw();if(sim)answer(robot())}
+function draw(){const x=$('c').getContext('2d'),S=560;x.fillStyle='#1a1816';x.fillRect(0,0,S,S);const cx=t.where%2?410:150,cy=t.where>1?410:150;
+ for(let j=0;j<40;j++)for(let i=0;i<40;i++){const px=7+i*14+(Math.random()-.5)*4,py=7+j*14+(Math.random()-.5)*4,b=BASE*(LO+Math.random()*(HI-LO)),inn=(px-cx)**2+(py-cy)**2<92**2;
+  x.fillStyle=css(inn?cone(t.r.k,t.sign*t.r.c,b):[b,b,b]);x.beginPath();x.arc(px,py,5+Math.random()*1.6,0,7);x.fill()}}
+function robot(){const weak={protan:0,deutan:1,tritan:2}[sim],lim=t.r.k===weak?(q.get('mild')?.06:9):.02;return t.r.c>lim?t.where:Math.random()<.5?-1:Math.floor(Math.random()*4)}
+function answer(a){const r=t.r,good=a===t.where;r.n++;if(r.c>=MAX[r.k]*.999){r.atmax++;if(!good)r.miss++}
+ let d=0;if(good){if(++r.ok>=(r.rev.length?2:1)){d=-1;r.ok=0}}else{d=1;r.ok=0}
+ if(d){if(r.dir&&d!==r.dir){r.rev.push(r.c);r.step=Math.max(.75,r.step+.1)}r.dir=d;r.c=Math.min(MAX[r.k],Math.max(.002,d<0?r.c*r.step:r.c/r.step))}sim?next():setTimeout(next,60)}
+function done(){const th=runs.map(r=>{const seen=r.n-r.miss;if(r.atmax>=4&&r.miss>=3)return Infinity;const v=r.rev.slice(-4);return v.length?Math.exp(v.reduce((a,x)=>a+Math.log(x),0)/v.length):r.c});result(th)}
+function result(th){$('b').hidden=true;$('r').hidden=false;const[L,G,B]=th,fin=x=>Math.min(x,1);let type='none',s=0;const rg=fin(L)/fin(G);
+ if(rg>1.8){type='protan';s=L===Infinity?1:Math.min(.9,.25+.3*Math.log2(L/G))}else if(rg<1/1.8){type='deutan';s=G===Infinity?1:Math.min(.9,.25+.3*Math.log2(G/L))}else if(B>.35){type='tritan';s=B===Infinity?1:.6}
+ const T={protan:['Red-weak (protan)','Your red cones do less than the others. Reds look darker or browner to you, and red and green come close to each other.'],deutan:['Green-weak (deutan)','Your green cones do less than the others. Red and green come close to each other, but reds do not look darker.'],tritan:['Blue-weak (tritan)','Blue and green, and yellow and pink, come close to each other.'],none:['No clear weakness found','This rough test could not find one. A mild one can slip through.']}[type];
+ $('ti').textContent=T[0]+(type==='none'?'':s===1?', strong':s>.6?', medium to strong':', mild');$('tx').textContent=T[1];
+ $('tb').innerHTML='<tr><th>Kind of cone</th><th>Smallest difference you saw</th></tr>'+th.map((x,i)=>`<tr><td>${names[i]}</td><td>${x===Infinity?'none, even at the strongest':(100*x).toFixed(1)+' %'}</td></tr>`).join('');
+ window.res={type,s,th};show(type,s);say()}
+const S1={protan:[[.152286,1.052583,-.204868],[.114503,.786281,.099216],[-.003882,-.048116,1.051998]],deutan:[[.367322,.860646,-.227968],[.280085,.672501,.047413],[-.01182,.04294,.968881]],tritan:[[1.255528,-.076749,-.178779],[-.078411,.930809,.147602],[.004733,.691367,.3039]]};
+const hex=h=>[1,3,5].map(i=>dec(parseInt(h.slice(i,i+2),16))),as=(h,ty,s)=>{const v=hex(h);if(!S1[ty])return h;const w=mul(S1[ty],v);return css(v.map((x,i)=>x*(1-s)+w[i]*s))};
+const base={bg:'#211e1b',dim:'#a79f93',text:'#ece6dc',live:'#ee9a55',bad:'#d98a7e',add:'#16301f',del:'#3a1c19',card:'#181513'};
+function page(n,c,o={}){const f=o.f||(x=>x),k=Object.fromEntries(Object.entries(c).map(([a,b])=>[a,f(b)]));
+ return `<div><div class="shot" style="background:${k.bg};color:${k.dim}"><div style="color:${k.text}">I'll build it and test it.</div><div>▷ Checked the Rust toolchain</div><div style="color:${k.bad}">${o.icon?'✕':'▷'} Ran the tests, which failed</div><div><span style="color:${k.live}">Thinking</span> about the third test</div><code style="display:block;margin-top:8px;background:${k.card};color:${k.text}"><div>&nbsp; let n = read(&mut f)?;</div><div style="background:${k.del}">− if n > 0 {</div><div style="background:${k.add}">+ if n == 0 { break; }</div></code></div><div class="big">${n}</div></div>`}
+function show(ty,s){$('p1').innerHTML=page(1,base)+page(2,base,{f:x=>as(x,ty,s)});
+ $('p2').innerHTML=page('A',base)+page('B',{...base,bad:'#f0b3a6',add:'#24493a',del:'#2a1512'},{icon:1})+page('C',{...base,bad:'#ffd9a0',add:'#1d3f63',del:'#4a3410'},{icon:1});
+ $('p2').querySelectorAll('.big').forEach(e=>{const b=document.createElement('button');b.textContent='Pick '+e.textContent;b.onclick=()=>{res.pick=e.textContent;mark($('p2'),b);say()};const d=document.createElement('div');d.className='row';d.append(b);e.after(d)})}
+const mark=(box,b)=>{box.querySelectorAll('button').forEach(x=>x.classList.remove('on'));b.classList.add('on')};
+function say(){const r=res;$('out').textContent=`colour test: ${r.type} ${Math.round(100*r.s)} %, red ${r.th.map(x=>x===Infinity?'none':(100*x).toFixed(1)).join(' green ').replace(/ green ([^ ]+)$/,' blue $1')}, compare: ${r.same||'?'}, pick: ${r.pick||'?'}`}
+$('same').onclick=e=>{const b=e.target.closest('button');if(b){res.same=b.dataset.s;mark($('same'),b);say()}};
+const start=()=>{runs=fresh();$('a').hidden=$('r').hidden=true;$('b').hidden=false;next()};$('start').onclick=$('again').onclick=start;$('none').onclick=()=>answer(-1);
+$('c').onclick=e=>{const b=$('c').getBoundingClientRect();answer((e.clientX-b.left>b.width/2?1:0)+(e.clientY-b.top>b.height/2?2:0))};
+addEventListener('keydown',e=>{if($('b').hidden)return;if('1234'.includes(e.key)&&e.key)answer(+e.key-1);else if(e.key===' '){e.preventDefault();answer(-1)}});
+if(sim)start();
+</script></html>
