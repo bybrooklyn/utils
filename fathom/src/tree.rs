@@ -173,6 +173,7 @@ impl Batch {
     }
 
     /// A new entry, `id`, in the folder `parent`.
+    #[allow(clippy::too_many_arguments)]
     pub fn make(&mut self, id: u32, parent: u32, name: &[u8], kind: Kind, own: Sums, mtime: i64, mount: bool) {
         let name_at = self.names.len() as u32;
         self.names.extend_from_slice(name);
@@ -482,7 +483,7 @@ mod tests {
             t.links.push(Link::new((0, id), z, b"f", s, 0));
             t.links.push(Link::new((0, id), a, b"f", s, 0));
         }
-        let mut go = |t: &mut Tree| {
+        let go = |t: &mut Tree| {
             t.settle_links();
             t.roll_up();
             (t.node(a).total.disk, t.node(z).total.disk)

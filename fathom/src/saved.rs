@@ -138,7 +138,7 @@ fn read(b: &[u8], a: &About) -> Option<Tree> {
     let nodes = take(count.checked_mul(NODE)?)?;
     let mut t = Tree { root: a.root.clone(), names, ..Default::default() };
     t.nodes.reserve(count);
-    for (i, n) in nodes.chunks_exact(NODE).enumerate() {
+    for (i, n) in nodes.as_chunks::<NODE>().0.iter().enumerate() {
         let u32_at = |i: usize| u32::from_le_bytes(n[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(n[i..i + 8].try_into().unwrap());
         let (parent, name_at, name_len) = (u32_at(0), u32_at(4), u16::from_le_bytes([n[8], n[9]]));

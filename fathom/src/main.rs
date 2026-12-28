@@ -1,12 +1,15 @@
 //! fathom: where the space went. A parallel disk usage scanner with a TUI for people, and commands
 //! that answer in text or JSON and never change a file, for agents.
 
+mod draw;
 mod mounts;
 mod query;
 mod saved;
 mod scan;
 mod text;
+mod trash;
 mod tree;
+mod tui;
 
 use query::{Ask, Cmd};
 use scan::{Filter, Options};
@@ -98,8 +101,8 @@ fn main() {
             "-d" | "--depth" => depth = number(value()),
             "--min" => f.min = size(value()),
             "--max" => f.max = Some(size(value())),
-            "--name" => _ = f.names.push(value()),
-            "--ext" => _ = f.exts.push(value().trim_start_matches('.').into()),
+            "--name" => f.names.push(value()),
+            "--ext" => f.exts.push(value().trim_start_matches('.').into()),
             "--older" => f.before = Some(text::now() - age(value())),
             "--newer" => f.after = Some(text::now() - age(value())),
             "--dirs" => dirs = true,
@@ -135,7 +138,9 @@ fn main() {
         eprintln!("fathom: {} is {}, which the kernel makes up; the sizes there aren't real", path.display(), m.fs);
         std::process::exit(1);
     }
-    let cmd = cmd.unwrap_or(Cmd::Tree);
+    let Some(cmd) = cmd else {
+        return tui::run(&full, opts, apparent).unwrap_or_else(|e| fail(e));
+    };
     let min = f.min;
     opts.filter = Some(f);
     let rows = rows.unwrap_or(if cmd == Cmd::Tree { 40 } else { 20 });

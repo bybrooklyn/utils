@@ -239,7 +239,6 @@ pub struct Scan {
     pub tree: Arc<Mutex<Tree>>,
     shared: Arc<Shared>,
     boss: Option<thread::JoinHandle<Found>>,
-    top: u32,
     began: Instant,
     pub at: i64, // when it started, in unix seconds
 }
@@ -300,17 +299,12 @@ pub fn again(tree: Arc<Mutex<Tree>>, node: u32, opts: Options) -> io::Result<Sca
         all
     });
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    Ok(Scan { tree, shared, boss: Some(boss), top: node, began: Instant::now(), at })
+    Ok(Scan { tree, shared, boss: Some(boss), began: Instant::now(), at })
 }
 
 impl Scan {
     pub fn done(&self) -> bool {
         self.boss.as_ref().is_none_or(|b| b.is_finished())
-    }
-
-    /// The folder being scanned.
-    pub fn top(&self) -> u32 {
-        self.top
     }
 
     pub fn began(&self) -> Instant {
@@ -385,6 +379,7 @@ fn work(s: &Shared, own: &Worker<Task>) -> (Found, Vec<Link>) {
         batch: Batch::default(),
     };
     let mut idle = 0;
+    let mut wrote = Instant::now();
     while s.left.load(Acquire) > 0 && !s.stop.load(Relaxed) {
         let Some(task) = next(s, own) else {
             if bag.batch.len() > 0 {
@@ -412,8 +407,10 @@ fn work(s: &Shared, own: &Worker<Task>) -> (Found, Vec<Link>) {
                 queue(s, own, node, &fd, 0, None, &mut bag);
             }
         }
-        if bag.batch.len() >= BATCH {
+        // on a cold disk even a small batch takes a while, and someone may be watching
+        if bag.batch.len() >= BATCH || (bag.batch.len() > 0 && wrote.elapsed() > Duration::from_millis(100)) {
             s.tree.lock().unwrap().take(&mut bag.batch);
+            wrote = Instant::now();
         }
         if s.left.fetch_sub(1, AcqRel) == 1 {
             s.bell.notify_all();
@@ -685,7 +682,8 @@ pub fn small(dir: &Path) -> io::Result<Vec<Small>> {
         let e = e?;
         let Ok(m) = e.metadata() else { continue };
         let (disk, regular) = (m.blocks() * 512, m.is_file() || m.is_symlink());
-        if m.is_dir() || m.len().max(disk) >= KEEP {
+        // a big file has an entry already, unless it's a hard link counted under another name
+        if m.is_dir() || (m.len().max(disk) >= KEEP && m.nlink() == 1) {
             continue;
         }
         let sums = Sums { disk, size: if regular { m.len() } else { 0 }, files: 1 };
@@ -786,7 +784,7 @@ pub mod tests {
         d.file("skip/x", 10);
         d.file("yes/x", 10);
         d.file("yes/x.tmp", 10);
-        fs::set_permissions(d.0.join("no"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(d.0.join("no"), fs::Permissions::from_mode(0o000)).unwrap();
         let (t, _) = scan(&d.0, Options { excludes: vec!["skip".into(), "*.tmp".into()], ..Default::default() });
         fs::set_permissions(d.0.join("no"), fs::Permissions::from_mode(0o755)).unwrap();
         let t = t.lock().unwrap();

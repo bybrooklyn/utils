@@ -3,7 +3,7 @@
 
 use crate::{
     mounts, saved,
-    scan::{self, Filter, Found, Hit, Options},
+    scan::{self, Found, Hit, Options},
     text::{self, bar, clean, count, fit, fit_end, human, pct, thousands, tilde},
     tree::{KEEP, Kind, NONE, ROOT, Sums, Tree},
 };
@@ -649,7 +649,7 @@ pub fn disks(json: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::tests::Temp;
+    use crate::scan::{Filter, tests::Temp};
 
     fn ask(path: &Path, rows: usize) -> Ask {
         let opts = Options { filter: Some(Filter { apparent: true, ..Default::default() }), ..Default::default() };

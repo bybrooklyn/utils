@@ -12,6 +12,7 @@ General stuff I use every day on my PC and my home server. Each folder is its ow
 | [dotfiles](dotfiles/) | My zsh setup and prompt, plus btop, fastfetch and micro configs. |
 | [lealand](lealand/) | `ll`: walk around folders with the arrow keys under the prompt, land the shell where you stop. Two-letter chords open Claude Code, Dolphin and the rest. |
 | [soem](soem/) | Lines of code per folder, drawn as bars. Built on tokei. |
+| [fathom](fathom/) | Where the disk space went: a fast scanner to walk around in, with read-only commands and JSON for agents. |
 | [cwpl](cwpl/) | Charlotte's Weak Copyleft Public License: the Mozilla Public License 2.0 plus a network clause. |
 
 ## How to use it
@@ -36,6 +37,7 @@ Everything here is built for my setup: CachyOS (Arch) with KDE Plasma on Wayland
    bash ~/utils/dotfiles/install.sh
    bash ~/utils/soem/install.sh
    bash ~/utils/lealand/install.sh
+   bash ~/utils/fathom/install.sh
    ```
 
 4. To update later, `git -C ~/utils pull` and run the installer again. They're all safe to run twice.
