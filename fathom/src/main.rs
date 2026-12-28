@@ -13,11 +13,12 @@ mod tui;
 
 use query::{Ask, Cmd};
 use scan::{Filter, Options};
-use std::{env, fs, io::IsTerminal, path::PathBuf};
+use std::{env, ffi::OsString, fs, io::IsTerminal, path::PathBuf};
 
 const HELP: &str = "\
 usage: fathom [PATH]           look around in it (prints the tree when not in a terminal)
        fathom tree  [PATH]     where the space is: the biggest folders and files, as a tree
+       fathom size  PATH...    what each file or folder adds up to, and all of them together
        fathom top   [PATH]     the biggest files, or folders with --dirs
        fathom find  [PATH]     files that match, or folders with --dirs, and what they add up to
        fathom types [PATH]     space by file ending
@@ -35,6 +36,7 @@ Only the first, in a terminal, can change anything (it can move things to the tr
   --older AGE        find: not changed for this long (90s, 10m, 2h, 30d, 6w, 1y)
   --newer AGE        find: changed within this long
   --apparent         go by the length of files, not the space they take on disk
+  -L, --follow       count what symlinks point to as well, still nothing twice
   -x, --one-fs       stay on one filesystem
   -e, --exclude GLOB leave out files and folders with this name (again for another)
   -j, --threads N    how many threads scan
@@ -44,6 +46,29 @@ Only the first, in a terminal, can change anything (it can move things to the tr
 fn die(msg: &str) -> ! {
     eprintln!("fathom: {msg}");
     std::process::exit(2)
+}
+
+/// What went wrong, without the number.
+fn why(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    s.split(" (os error").next().unwrap_or(&s).to_lowercase()
+}
+
+/// Takes apart --rows=5 and -n5, so they read the same as --rows 5 and -n 5.
+fn split(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let (mut out, mut plain) = (Vec::new(), false);
+    for a in args {
+        plain |= a == "--";
+        let two = a.to_str().filter(|_| !plain).and_then(|s| match s.strip_prefix("--") {
+            Some(_) => s.split_once('='),
+            None => s.split_at_checked(2).filter(|(o, v)| ["-n", "-d", "-j", "-e"].contains(o) && !v.is_empty()),
+        });
+        match two {
+            Some((o, v)) => out.extend([o.into(), v.into()]),
+            None => out.push(a),
+        }
+    }
+    out
 }
 
 /// The commands an option is for, when it isn't for all of them.
@@ -58,13 +83,14 @@ fn goes_with(option: &str) -> Option<&'static [Cmd]> {
 }
 
 fn main() {
-    let mut args = env::args_os().skip(1).peekable();
+    let mut args = split(env::args_os().skip(1)).into_iter().peekable();
     let first = args.peek().and_then(|a| a.to_str()).unwrap_or("").to_string();
     let cmd = match first.as_str() {
         "tree" => Some(Cmd::Tree),
         "top" => Some(Cmd::Top),
         "find" => Some(Cmd::Find),
         "types" => Some(Cmd::Types),
+        "size" => Some(Cmd::Size),
         _ => None,
     };
     let disks = first == "disks";
@@ -72,7 +98,7 @@ fn main() {
         args.next();
     }
 
-    let (mut path, mut json, mut apparent, mut dirs, mut save) = (None, false, false, false, true);
+    let (mut paths, mut json, mut apparent, mut dirs, mut save) = (Vec::new(), false, false, false, true);
     let (mut rows, mut depth, mut max_age) = (None, 4, None);
     let (mut opts, mut f) = (Options::default(), Filter::default());
     let mut only: Vec<(String, &[Cmd])> = Vec::new(); // options given that go with some commands and not others
@@ -94,6 +120,7 @@ fn main() {
             "--json" => json = true,
             "--apparent" => apparent = true,
             "-x" | "--one-fs" => opts.one_fs = true,
+            "-L" | "--follow" => opts.follow = true,
             "-e" | "--exclude" => opts.excludes.push(value()),
             "-j" | "--threads" => opts.threads = number(value()).min(512),
             "--no-save" => save = false,
@@ -107,13 +134,13 @@ fn main() {
             "--newer" => f.after = Some(text::now() - age(value())),
             "--dirs" => dirs = true,
             "--max-age" => max_age = Some(age(value())),
-            "" if path.is_none() && !arg.is_empty() => path = Some(PathBuf::from(arg)),
+            "" if (paths.is_empty() || cmd == Some(Cmd::Size)) && !arg.is_empty() => paths.push(PathBuf::from(arg)),
             "" => die("only one folder at a time"),
             _ => die(&format!("no option {s} (fathom --help lists them)")),
         }
     }
     if disks {
-        if path.is_some() || !only.is_empty() {
+        if !paths.is_empty() || !only.is_empty() {
             die("disks only takes --json");
         }
         return query::disks(json);
@@ -125,10 +152,16 @@ fn main() {
     }
     f.apparent = apparent;
 
-    let path = path.unwrap_or_else(|| ".".into());
+    if paths.is_empty() {
+        paths.push(".".into());
+    }
+    if cmd == Some(Cmd::Size) {
+        let ask = Ask { path: PathBuf::new(), json, apparent, depth, rows: 1, min: 0, dirs, max_age, save, opts };
+        std::process::exit(if query::sizes(&paths, &ask) { 0 } else { 1 });
+    }
+    let path = paths.swap_remove(0);
     let fail = |e: std::io::Error| -> ! {
-        let why = e.to_string();
-        eprintln!("fathom: {}: {}", path.display(), why.split(" (os error").next().unwrap_or(&why).to_lowercase());
+        eprintln!("fathom: {}: {}", path.display(), why(&e));
         std::process::exit(1)
     };
     let full = fs::canonicalize(&path).unwrap_or_else(|e| fail(e));
@@ -147,5 +180,16 @@ fn main() {
     let ask = Ask { path: full, json, apparent, depth, rows, min, dirs, max_age, save, opts };
     if let Err(e) = query::run(cmd, &ask) {
         fail(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joined_options() {
+        let go = |a: &[&str]| split(a.iter().map(OsString::from)).into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(go(&["tree", "-n5", "--ext=a=b", "-L", "--", "-n5"]), ["tree", "-n", "5", "--ext", "a=b", "-L", "--", "-n5"]);
     }
 }

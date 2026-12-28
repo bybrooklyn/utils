@@ -12,7 +12,7 @@ General stuff I use every day on my PC and my home server. Each folder is its ow
 | [dotfiles](dotfiles/) | My zsh setup and prompt, plus btop, fastfetch and micro configs. |
 | [lealand](lealand/) | `ll`: walk around folders with the arrow keys under the prompt, land the shell where you stop. Two-letter chords open Claude Code, Dolphin and the rest. |
 | [soem](soem/) | Lines of code per folder, drawn as bars. Built on tokei. |
-| [fathom](fathom/) | Where the disk space went: a fast scanner to walk around in, with read-only commands and JSON for agents. |
+| [fathom](fathom/) | Where the disk space went: a fast scanner to walk around in, like ncdu, with read-only commands for agents and a Claude Code mod that uses it instead of `du`. |
 | [cwpl](cwpl/) | Charlotte's Weak Copyleft Public License: the Mozilla Public License 2.0 plus a network clause. |
 
 ## How to use it

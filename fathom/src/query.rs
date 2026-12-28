@@ -14,7 +14,7 @@ use std::{
     ffi::OsStr,
     fmt::Write as _,
     io::{self, IsTerminal, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,6 +25,7 @@ pub enum Cmd {
     Top,
     Find,
     Types,
+    Size,
 }
 
 /// Everything the arguments can say.
@@ -61,7 +62,7 @@ pub fn run(cmd: Cmd, ask: &Ask) -> io::Result<()> {
     };
     // small files aren't in a saved scan, so only some questions can be answered from one
     let can = cmd == Cmd::Tree || ask.dirs || cmd == Cmd::Top;
-    let old = ask.max_age.filter(|_| can && ask.opts.excludes.is_empty()).and_then(|age| from_saved(ask, age, files));
+    let old = ask.max_age.filter(|_| can && plain(ask)).and_then(|age| from_saved(ask, age, files));
     let got = match old {
         Some(g) => g,
         None => fresh(cmd, ask, files)?,
@@ -69,11 +70,17 @@ pub fn run(cmd: Cmd, ask: &Ask) -> io::Result<()> {
     let out = match cmd {
         Cmd::Tree => tree(ask, &got),
         Cmd::Types => types(ask, &got),
+        Cmd::Size => return Ok(()), // sizes() does that one
         _ if ask.dirs => folders(cmd, ask, &got),
         _ => hits(cmd, ask, &got),
     };
     say(&out);
     Ok(())
+}
+
+/// Whether this is the whole of a folder, scanned the usual way. Only those are saved.
+fn plain(ask: &Ask) -> bool {
+    ask.opts.excludes.is_empty() && !ask.opts.follow
 }
 
 /// Prints it all at once. Whoever was reading may have gone (`| head`), which is fine.
@@ -93,7 +100,7 @@ fn fresh(cmd: Cmd, ask: &Ask, files: bool) -> io::Result<Got> {
     let found = s.wait();
     let (at, took) = (s.at, s.began().elapsed());
     let tree = std::mem::take(&mut *s.tree.lock().unwrap());
-    if ask.save && took > SLOW && ask.opts.excludes.is_empty() {
+    if ask.save && took > SLOW && plain(ask) {
         let about = saved::About { root: ask.path.clone(), at, ms: took.as_millis() as u64, one_fs: ask.opts.one_fs };
         if let Err(e) = saved::save(&tree, &about) {
             eprintln!("fathom: couldn't save the scan: {e}");
@@ -373,6 +380,9 @@ fn tree(ask: &Ask, g: &Got) -> String {
                 _ => "dir",
             };
             m.insert("kind".into(), json!(kind));
+            if r.id.is_some_and(|id| t.node(id).link) {
+                m.insert("symlink".into(), json!(true));
+            }
             m.insert("depth".into(), json!(r.depth));
             m.append(&mut sums(r.sums));
             if kind == "dir" {
@@ -590,6 +600,104 @@ fn types(ask: &Ask, g: &Got) -> String {
     out + &l.trouble(g)
 }
 
+// ---------- size ----------
+
+/// What each path adds up to, and all of them together with nothing counted twice. Says whether
+/// every one of them could be looked at.
+pub fn sizes(paths: &[PathBuf], ask: &Ask) -> bool {
+    struct One {
+        path: PathBuf, // as it was asked for
+        real: PathBuf,
+        kind: &'static str,
+        sums: Sums,
+        dirs: u32,
+        unread: usize,
+    }
+    let (mut v, mut bad) = (Vec::<One>::new(), Vec::new());
+    let mut all = Sums::default();
+    let mut dirs = 0;
+    let mut linked = std::collections::HashSet::new(); // hard links counted, by device and inode
+    let reals: Vec<Option<PathBuf>> = paths.iter().map(|p| std::fs::canonicalize(p).ok()).collect();
+    for (i, path) in paths.iter().enumerate() {
+        let one = (|| {
+            let real = std::fs::canonicalize(path)?;
+            let m = std::fs::metadata(&real)?;
+            // inside another path, or the same as an earlier one: the total has it already
+            let within = |(j, r): (usize, &Option<PathBuf>)| r.as_ref().is_some_and(|r| j != i && real.starts_with(r) && (*r != real || j < i));
+            let again = reals.iter().enumerate().any(within);
+            if !m.is_dir() {
+                let sums = Sums { disk: m.blocks() * 512, size: if m.is_file() { m.len() } else { 0 }, files: 1 };
+                if !again && (m.nlink() == 1 || linked.insert((m.dev(), m.ino()))) {
+                    all.add(sums);
+                }
+                return Ok(One { path: path.clone(), real, kind: "file", sums, dirs: 0, unread: 0 });
+            }
+            let mut s = scan::start(&real, Options { filter: None, ..ask.opts.clone() })?;
+            s.wait();
+            let t = s.tree.lock().unwrap();
+            let n = t.node(ROOT);
+            if !again {
+                all.add(n.total);
+                dirs += n.dirs;
+                for l in t.links.iter().filter(|l| l.counts() && !linked.insert(l.id)) {
+                    all.sub(l.sums);
+                }
+            }
+            Ok(One { path: path.clone(), real, kind: "dir", sums: n.total, dirs: n.dirs, unread: t.trouble(ROOT).0.len() })
+        })();
+        match one {
+            Ok(o) => v.push(o),
+            Err(e) => bad.push((path, crate::why(&e))),
+        }
+    }
+    let ok = bad.is_empty();
+    if ask.json {
+        let mut m = Map::new();
+        m.insert("fathom".into(), json!(1));
+        m.insert("command".into(), json!("size"));
+        m.insert("complete".into(), json!(ok && v.iter().all(|o| o.unread == 0)));
+        let mut total = sums(all);
+        total.insert("dirs".into(), json!(dirs));
+        m.insert("total".into(), total.into());
+        let items = v.iter().map(|o| {
+            let mut i = Map::new();
+            put_path(&mut i, &o.path);
+            if std::fs::symlink_metadata(&o.path).is_ok_and(|m| m.is_symlink()) {
+                i.insert("symlink_to".into(), json!(o.real.to_string_lossy()));
+            }
+            i.insert("kind".into(), json!(o.kind));
+            i.append(&mut sums(o.sums));
+            if o.kind == "dir" {
+                i.insert("dirs".into(), json!(o.dirs));
+                i.insert("unreadable".into(), json!(o.unread));
+            }
+            Value::from(i)
+        });
+        m.insert("items".into(), items.collect::<Vec<_>>().into());
+        let bad: Vec<Value> = bad.iter().map(|(p, e)| json!({ "path": p.to_string_lossy(), "error": e })).collect();
+        m.insert("errors".into(), bad.into());
+        say(&lines(&m));
+        return ok;
+    }
+    let l = look();
+    let Look { dim, bold, amber, off, .. } = l;
+    let mut out = String::new();
+    for o in &v {
+        let slash = if o.kind == "dir" && o.path.file_name().is_some() { "/" } else { "" };
+        let _ = write!(out, "{bold}{:>6}{off}   {}{slash}", human(o.sums.by(ask.apparent)), clean(o.path.as_os_str()));
+        if o.unread > 0 {
+            let _ = write!(out, "   {amber}couldn't read all of {}{off}", count(o.unread as u64, "folder"));
+        }
+        out.push('\n');
+    }
+    if v.len() > 1 {
+        let _ = writeln!(out, "{bold}{:>6}{off}   {dim}together{off}", human(all.by(ask.apparent)));
+    }
+    say(&out);
+    bad.iter().for_each(|(p, e)| eprintln!("fathom: {}: {e}", p.display()));
+    ok
+}
+
 // ---------- disks ----------
 
 /// Each real disk once, where it's first mounted, and how full it is.
@@ -662,6 +770,7 @@ mod tests {
         let s = match cmd {
             Cmd::Tree => tree(a, &g),
             Cmd::Types => types(a, &g),
+            Cmd::Size => unreachable!(),
             _ if a.dirs => folders(cmd, a, &g),
             _ => hits(cmd, a, &g),
         };

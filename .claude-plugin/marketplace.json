@@ -1,0 +1,11 @@
+{
+  "name": "bybrooklyn-utils",
+  "owner": { "name": "bybrooklyn" },
+  "plugins": [
+    {
+      "name": "fathom",
+      "source": "./fathom/mod",
+      "description": "Gives Claude fathom, a fast read-only disk usage scanner, to use instead of du, and reminds it after a du."
+    }
+  ]
+}

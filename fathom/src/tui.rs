@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Esc twice, or q twice, within this long quits.
+/// Esc twice within this long quits.
 const TWICE: Duration = Duration::from_millis(1000);
 /// How many files the biggest-files view lists.
 const BIGGEST: usize = 500;
@@ -52,6 +52,17 @@ pub enum Mode {
     Browse,
     Filter,
     Help,
+    Info,
+    Confirm, // trash it? y or n
+}
+
+/// What's between the brackets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Graph {
+    Bar,
+    Share,
+    Both,
+    None,
 }
 
 /// What a row stands for, the same from one refresh to the next: a name in a folder.
@@ -64,10 +75,22 @@ pub struct Row {
     pub label: String,
     pub dir: bool,
     pub kind: Kind,
+    pub flag: char,
+    pub up: bool, // the way up to the parent folder
     pub sums: Sums,
+    pub dirs: u32,
     pub mtime: i64,
+    pub target: Option<PathBuf>, // where a symlink points
     pub note: &'static str,
     pub real: bool, // a file or folder, and not a type or the small files together
+}
+
+impl Row {
+    /// A row that isn't a file or folder.
+    fn plain(key: Key, label: String, sums: Sums) -> Row {
+        let (kind, flag) = (Kind::File, ' ');
+        Row { key, id: None, label, dir: false, kind, flag, up: false, sums, dirs: 0, mtime: 0, target: None, note: "", real: false }
+    }
 }
 
 /// Something that went to the trash, and what has to be put back in the tree with it.
@@ -94,10 +117,15 @@ pub struct App {
     back: Vec<u32>,
     pub view: View,
     pub sort: Sort,
+    pub backwards: bool,
+    pub graph: Graph,
+    pub counts: bool,
+    pub times: bool,
     pub mode: Mode,
     pub filter: String,
     pub rows: Vec<Row>,
     pub total: Sums, // the folder you're in
+    pub dirs: u32,
     pub sel: usize,
     pub scroll: usize,
     moved: bool, // the cursor has been used here, so it stays on its row
@@ -177,10 +205,15 @@ impl App {
             back: Vec::new(),
             view: View::Folders,
             sort: Sort::Size,
+            backwards: false,
+            graph: Graph::Bar,
+            counts: false,
+            times: false,
             mode: Mode::Browse,
             filter: String::new(),
             rows: Vec::new(),
             total: Sums::default(),
+            dirs: 0,
             sel: 0,
             scroll: 0,
             moved: false,
@@ -271,8 +304,8 @@ impl App {
     fn read_small(&mut self) {
         self.small = None;
         let (tx, rx) = mpsc::channel();
-        let (dir, path) = (self.dir, self.path());
-        thread::spawn(move || tx.send((dir, scan::small(&path).unwrap_or_default())));
+        let (dir, path, follow) = (self.dir, self.path(), self.opts.follow);
+        thread::spawn(move || tx.send((dir, scan::small(&path, follow).unwrap_or_default())));
         self.small_rx = Some(rx);
         self.find_elsewhere();
     }
@@ -300,7 +333,7 @@ impl App {
             self.read_small();
             return self.refresh();
         }
-        self.total = t.node(self.dir).total;
+        (self.total, self.dirs) = (t.node(self.dir).total, t.node(self.dir).dirs);
         let mut rows = match self.view {
             View::Folders => self.folder_rows(&t),
             View::Files => self.file_rows(&t),
@@ -319,9 +352,18 @@ impl App {
                 Sort::Date => b.mtime.cmp(&a.mtime),
                 Sort::Name => std::cmp::Ordering::Equal,
             };
-            first.then_with(|| natural(&a.label, &b.label))
+            let first = first.then_with(|| natural(&a.label, &b.label));
+            if self.backwards { first.reverse() } else { first }
         });
+        if self.view == View::Folders && self.dir != ROOT && self.filter.is_empty() {
+            let up = Row::plain((self.dir, b"..".as_slice().into()), "..".into(), Sums::default());
+            rows.insert(0, Row { dir: true, up: true, ..up });
+        }
         self.rows = rows;
+        if !self.moved {
+            // on the first item, not on the way up
+            self.sel = usize::from(self.rows.first().is_some_and(|r| r.up));
+        }
         if let Some(i) = was.and_then(|k| self.rows.iter().position(|r| r.key == k)) {
             self.sel = i;
         }
@@ -337,33 +379,22 @@ impl App {
                 let small = small.iter().filter(|s| !here.contains(&*s.name));
                 let small: Vec<Row> = small
                     .map(|s| {
+                        // a link counted under another name still shows its size, as in ncdu
                         let other = s.links && self.elsewhere.contains(&s.name);
+                        let link = s.target.is_some();
                         Row {
-                            key: (self.dir, s.name.clone()),
-                            id: None,
-                            label: text::clean(OsStr::from_bytes(&s.name)),
-                            dir: false,
-                            kind: Kind::File,
-                            sums: if other { Sums::default() } else { s.sums },
+                            flag: if link { '@' } else if s.links { 'H' } else { ' ' },
                             mtime: s.mtime,
-                            note: if other { "hard link, counted under its other name" } else { "" },
+                            target: s.target.clone(),
+                            note: if other { "counted under another name" } else { "" },
                             real: true,
+                            ..Row::plain((self.dir, s.name.clone()), text::clean(OsStr::from_bytes(&s.name)), s.sums)
                         }
                     })
                     .collect();
                 rows.extend(small);
             }
-            None if own.files > 0 => rows.push(Row {
-                key: (self.dir, Box::default()),
-                id: None,
-                label: "(small files)".into(),
-                dir: false,
-                kind: Kind::File,
-                sums: own,
-                mtime: 0,
-                note: "",
-                real: false,
-            }),
+            None if own.files > 0 => rows.push(Row::plain((self.dir, Box::default()), "(small files)".into(), own)),
             None => {}
         }
         rows
@@ -374,7 +405,6 @@ impl App {
         let note = match n.kind {
             Kind::Unreadable => "can't be read",
             Kind::Partial => "not all of it could be read",
-            Kind::Pending if self.scan.is_some() => "…",
             k => k.skipped().unwrap_or(""),
         };
         Row {
@@ -383,8 +413,12 @@ impl App {
             label: text::clean(OsStr::from_bytes(t.name(id))),
             dir: t.is_dir(id),
             kind: n.kind,
+            flag: App::flag(n.kind, n.bad, n.link, n.total.files == 0 && n.dirs == 0),
+            up: false,
             sums: n.total,
+            dirs: n.dirs,
             mtime: n.mtime,
+            target: None,
             note,
             real: true,
         }
@@ -402,18 +436,8 @@ impl App {
 
     fn type_rows(&self) -> Vec<Row> {
         let done = self.types_done.iter().filter(|t| t.0 == self.dir).flat_map(|t| &t.1);
-        done.map(|(e, s)| Row {
-            key: (NONE, e.clone()),
-            id: None,
-            label: if e.is_empty() { "no ending".into() } else { format!(".{}", text::clean(OsStr::from_bytes(e))) },
-            dir: false,
-            kind: Kind::File,
-            sums: *s,
-            mtime: 0,
-            note: "",
-            real: false,
-        })
-        .collect()
+        let label = |e: &[u8]| if e.is_empty() { "(no extension)".into() } else { format!(".{}", text::clean(OsStr::from_bytes(e))) };
+        done.map(|(e, s)| Row::plain((NONE, e.clone()), label(e), *s)).collect()
     }
 
     // ---------- moving around ----------
@@ -447,6 +471,9 @@ impl App {
 
     fn open(&mut self) {
         let Some(r) = self.rows.get(self.sel).cloned() else { return };
+        if r.up {
+            return self.up();
+        }
         match (self.view, r.id) {
             (View::Folders, Some(id)) if r.dir => match r.kind {
                 Kind::Unreadable => self.say("you can't read that folder"),
@@ -488,6 +515,12 @@ impl App {
         }
     }
 
+    /// Sorts by something, or the other way round when it's sorted by that already.
+    fn sort_by(&mut self, s: Sort) {
+        (self.backwards, self.sort) = (self.sort == s && !self.backwards, s);
+        self.refresh();
+    }
+
     fn show(&mut self, v: View) {
         self.view = v;
         self.types = None;
@@ -503,6 +536,7 @@ impl App {
             self.done = true;
             return;
         }
+        let again = self.twice.take().is_some_and(|(c, t)| c == k.code && t.elapsed() < TWICE);
         self.msg = None;
         let page = self.height.saturating_sub(1).max(1) as isize;
         if self.mode == Mode::Help {
@@ -523,6 +557,13 @@ impl App {
             KeyCode::End => return self.step(isize::MAX),
             _ => {}
         }
+        if self.mode == Mode::Browse && !ctrl {
+            match k.code {
+                KeyCode::Char('k') => return self.step(-1),
+                KeyCode::Char('j') => return self.step(1),
+                _ => {}
+            }
+        }
         if self.mode == Mode::Filter {
             match k.code {
                 KeyCode::Esc => {
@@ -541,32 +582,55 @@ impl App {
             (self.sel, self.moved) = (0, false);
             return self.refresh();
         }
-        let again = self.twice.take().is_some_and(|(c, t)| c == k.code && t.elapsed() < TWICE);
+        if self.mode == Mode::Info || self.mode == Mode::Confirm {
+            let yes = self.mode == Mode::Confirm && k.code == KeyCode::Char('y');
+            self.mode = Mode::Browse;
+            if yes {
+                self.trash();
+            }
+            return;
+        }
         match k.code {
-            KeyCode::Right | KeyCode::Enter => self.open(),
-            KeyCode::Left => self.up(),
+            KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(),
+            KeyCode::Left | KeyCode::Char('h' | '<') => self.up(),
             KeyCode::Backspace => self.go_back(),
             KeyCode::Tab => self.show(match self.view {
                 View::Folders => View::Files,
                 View::Files => View::Types,
                 View::Types => View::Folders,
             }),
-            KeyCode::Esc | KeyCode::Char('q') if again => self.done = true,
+            KeyCode::Char('q') => self.done = true,
+            KeyCode::Esc if again => self.done = true,
             KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.refresh();
             }
-            KeyCode::Esc | KeyCode::Char('q') => self.twice = Some((k.code, Instant::now())),
+            KeyCode::Esc => self.twice = Some((k.code, Instant::now())),
             KeyCode::Char('s') if ctrl => {
-                self.sort = match self.sort {
+                self.sort_by(match self.sort {
                     Sort::Size => Sort::Files,
                     Sort::Files => Sort::Date,
                     Sort::Date => Sort::Name,
                     Sort::Name => Sort::Size,
-                };
-                self.refresh();
+                });
             }
+            KeyCode::Char('n') => self.sort_by(Sort::Name),
+            KeyCode::Char('s') => self.sort_by(Sort::Size),
+            KeyCode::Char('C') => self.sort_by(Sort::Files),
+            KeyCode::Char('M') => self.sort_by(Sort::Date),
+            KeyCode::Char('c') => self.counts = !self.counts,
+            KeyCode::Char('m') => self.times = !self.times,
+            KeyCode::Char('g') => {
+                self.graph = match self.graph {
+                    Graph::Bar => Graph::Share,
+                    Graph::Share => Graph::Both,
+                    Graph::Both => Graph::None,
+                    Graph::None => Graph::Bar,
+                }
+            }
+            KeyCode::Char('i') if self.rows.get(self.sel).is_some_and(|r| !r.up) => self.mode = Mode::Info,
+            KeyCode::Char('d') if !self.marked.is_empty() || self.rows.get(self.sel).is_some_and(|r| r.real) => self.mode = Mode::Confirm,
             KeyCode::Char('z') if ctrl => self.undo_last(),
             KeyCode::Char('/') => self.mode = Mode::Filter,
             KeyCode::Char('?') => (self.mode, self.help_scroll) = (Mode::Help, 0),
@@ -595,8 +659,8 @@ impl App {
             MouseEventKind::ScrollDown if self.mode == Mode::Help => self.help_scroll += 3,
             MouseEventKind::ScrollUp => self.step(-3),
             MouseEventKind::ScrollDown => self.step(3),
-            MouseEventKind::Down(MouseButton::Left) if self.mode != Mode::Help => {
-                if let Some(&(.., d)) = self.crumbs.iter().find(|c| m.row + 2 == self.body_top && (c.0..c.1).contains(&m.column)) {
+            MouseEventKind::Down(MouseButton::Left) if matches!(self.mode, Mode::Browse | Mode::Filter) => {
+                if let Some(&(.., d)) = self.crumbs.iter().find(|c| m.row + 1 == self.body_top && (c.0..c.1).contains(&m.column)) {
                     if d != self.dir || self.view != View::Folders {
                         self.go(d, None);
                     }
@@ -672,7 +736,6 @@ impl App {
                 } else if r.id.is_some_and(mounted) {
                     no = Some(format!("{} has a disk mounted in it", r.label));
                 } else {
-                    // the size it's counted with, which for a hard link counted elsewhere is nothing
                     what.push(Trashed { path, key: r.key.clone(), id: r.id, sums: r.sums });
                 }
             }
@@ -894,17 +957,22 @@ mod tests {
         let (_d, mut app) = sample("tui-walk");
         let s = settle(&mut app);
         assert_eq!(labels(&app), ["big", "mid", "tiny"]);
-        assert!(s.contains("big/") && s.contains("3.0M"), "{s}");
+        assert!(s.contains("] /big") && s.contains("  3.0 MiB [####"), "{s}");
         press(&mut app, "→");
         settle(&mut app);
-        assert_eq!(labels(&app), ["movie.mkv", "notes.txt"]);
+        assert_eq!(labels(&app), ["..", "movie.mkv", "notes.txt"]);
         press(&mut app, "←");
         settle(&mut app);
         assert_eq!(app.rows[app.sel].label, "big");
         press(&mut app, "↓→");
         let s = settle(&mut app);
-        assert_eq!(labels(&app), ["a.log", "same.txt"]);
-        assert!(s.contains("counted under its other name"), "{s}");
+        assert_eq!(labels(&app), ["..", "a.log", "same.txt"]);
+        assert!(s.contains("H   4.9 KiB"), "{s}");
+        assert_eq!((app.sel, app.total.size), (1, 500_000));
+        press(&mut app, "↓i");
+        let s = settle(&mut app);
+        assert!(s.contains("counted under another name"), "{s}");
+        press(&mut app, "i");
         press(&mut app, "⌫");
         settle(&mut app);
         assert_eq!(app.dir, ROOT);
@@ -925,18 +993,24 @@ mod tests {
         settle(&mut app);
         press(&mut app, "ŞŞŞ");
         assert_eq!((app.sort, labels(&app)), (Sort::Name, vec!["big", "mid", "tiny"]));
+        press(&mut app, "n");
+        assert_eq!(labels(&app), ["tiny", "mid", "big"]);
+        press(&mut app, "sgcm");
+        assert_eq!(labels(&app), ["big", "mid", "tiny"]);
         press(&mut app, "/I");
         assert_eq!(labels(&app), ["big", "mid", "tiny"]);
         press(&mut app, "D"); // typed, not a command
         assert_eq!((app.filter.as_str(), labels(&app)), ("ID", vec!["mid"]));
         press(&mut app, "⎋");
         assert_eq!(app.rows.len(), 3);
-        press(&mut app, "q↓");
+        press(&mut app, "⎋↓⎋");
         assert!(!app.done);
-        press(&mut app, "q?");
+        press(&mut app, "dn");
+        assert!(app.job.is_none() && app.mode == Mode::Browse);
+        press(&mut app, "?");
         let s = settle(&mut app);
         assert!(s.contains("trash"), "{s}");
-        press(&mut app, "⎋qq");
+        press(&mut app, "⎋q");
         assert!(app.done);
     }
 
@@ -953,8 +1027,10 @@ mod tests {
                 app.refresh();
                 assert!(!screen(&mut app, w, h).contains('\x1b'));
             }
-            app.mode = Mode::Help;
-            screen(&mut app, w, h);
+            for m in [Mode::Help, Mode::Info, Mode::Confirm, Mode::Filter] {
+                app.mode = m;
+                screen(&mut app, w, h);
+            }
             app.mode = Mode::Browse;
         }
     }

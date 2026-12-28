@@ -1,80 +1,128 @@
-//! Drawing: a line saying where you are, the rows with their bars, and a line of help.
+//! Drawing, laid out like ncdu: a title, where you are, the biggest things first with a bar each,
+//! and the totals along the bottom. It keeps to the terminal's own colours, as ncdu does.
 
 use crate::{
-    text::{self, bar, count, fit, fit_end, human, pct, thousands},
+    text::{self, fit, fit_end, thousands},
     tree::{Kind, ROOT},
-    tui::{App, Mode, Row, Sort, View},
+    tui::{App, Graph, Mode, Row, Sort, View},
 };
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Modifier, Style, Stylize},
+    style::{Style, Stylize},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, Clear, Paragraph},
 };
 
-/// lealand's colours.
-mod pal {
-    use ratatui::style::Color::{self, Rgb};
-    pub const TEXT: Color = Rgb(0xe8, 0xe1, 0xcf); // cream
-    pub const DIR: Color = Rgb(0x9e, 0xd3, 0x8a); // willow
-    pub const DIM: Color = Rgb(0x86, 0x94, 0x82); // sage
-    pub const FAINT: Color = Rgb(0x5d, 0x66, 0x5a);
-    pub const AMBER: Color = Rgb(0xe0, 0xa8, 0x5c);
-    pub const ROSE: Color = Rgb(0xe0, 0x8a, 0x9a);
-    pub const SEL: Color = Rgb(0x22, 0x30, 0x25); // the selected row
-}
-
-const KEYS: [(&str, &str); 17] = [
-    ("← →", "up a folder, or into the one under the cursor (enter goes in too)"),
-    ("↑ ↓", "move; with ctrl, five at a time; pgup pgdn home end"),
-    ("backspace", "the folder you were in before"),
-    ("tab", "folders, then the biggest files in here, then space by file ending"),
-    ("/", "only names with this in them; tab keeps it, esc clears it"),
-    ("ctrl s", "sort by size, number of files, date or name"),
-    ("a", "space on disk, or the length of the files"),
-    ("r", "scan this folder again"),
-    ("space", "mark, for D; esc lets go of the marks"),
-    ("D", "to the trash, no questions: the marked ones, or the one under the cursor"),
-    ("ctrl z", "put the last ones trashed back"),
-    ("mouse", "click a row, click it again to open it; click a folder in the top line"),
-    ("qq  esc esc", "quit"),
+const KEYS: [(&str, &str); 24] = [
+    ("up, k", "Move cursor up (ctrl: five at a time)"),
+    ("down, j", "Move cursor down"),
+    ("right/enter", "Open selected directory"),
+    ("left, <, h", "Open parent directory"),
+    ("backspace", "Back to where you were before"),
+    ("tab", "Biggest files here, then space by extension"),
+    ("/", "Filter by name (tab keeps it, esc clears it)"),
+    ("n", "Sort by name (ascending/descending)"),
+    ("s", "Sort by size (ascending/descending)"),
+    ("C", "Sort by items (ascending/descending)"),
+    ("M", "Sort by time changed (ascending/descending)"),
+    ("space", "Mark for d and D (esc clears the marks)"),
+    ("d", "Move to the trash, asking first"),
+    ("D", "Move to the trash without asking"),
+    ("ctrl z", "Put the last ones trashed back"),
+    ("a", "Toggle between apparent size and disk usage"),
+    ("g", "Show percentage and/or graph"),
+    ("c", "Toggle display of child item counts"),
+    ("m", "Toggle display of the time changed"),
+    ("i", "Show information about selected item"),
+    ("r", "Recalculate the current directory"),
+    ("q", "Quit"),
     ("", ""),
-    ("", "Files under 1 MiB aren't in the biggest files. A file with several names (hard links) counts once."),
-    ("", "btrfs doesn't say what's compressed or shared between copies and snapshots, so deleting can free"),
-    ("", "less than the size shown. Trashing frees nothing until the trash is emptied."),
+    ("", "! can't be read    . something in it can't be"),
 ];
+const FLAGS: [(&str, &str); 4] = [
+    ("", "< excluded         > another filesystem or left out"),
+    ("", "@ symbolic link    H hard link, counted once"),
+    ("", "e empty directory  * marked"),
+    ("", "Trashing frees nothing until the trash is emptied"),
+];
+
+/// A size the way ncdu writes it: "  2.9 MiB", always nine wide.
+pub fn size(n: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let (mut f, mut i) = (n as f64, 0);
+    while f >= 999.95 && i < 5 {
+        f /= 1024.0;
+        i += 1;
+    }
+    format!("{f:>5.1} {:>3}", UNITS[i])
+}
 
 impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         let (w, h) = (area.width as usize, area.height);
-        if h < 5 || w < 20 {
+        if h < 4 || w < 20 {
             f.render_widget(Paragraph::new("too small"), area);
             return;
         }
-        self.body_top = 3;
-        self.height = h as usize - 5;
+        self.body_top = 2;
+        self.height = h as usize - 3;
         let line = |y: u16| Rect { x: 0, y, width: area.width, height: 1 };
-        let right = self.status();
-        let room = w.saturating_sub(right.width() + 5);
-        let left = self.head(room);
-        f.render_widget(Paragraph::new(left), line(1));
-        let rw = (right.width() as u16 + 1).min(area.width);
-        f.render_widget(Paragraph::new(right), Rect { x: area.width - rw, width: rw, ..line(1) });
-        f.render_widget(Paragraph::new("─".repeat(w.saturating_sub(4)).fg(pal::FAINT)), Rect { x: 2, width: area.width - 2, ..line(2) });
+        f.render_widget(Paragraph::new(self.title(w)).style(Style::new().reversed()), line(0));
+        f.render_widget(Paragraph::new(self.place(w)), line(1));
         let body = Rect { x: 0, y: self.body_top, width: area.width, height: self.height as u16 };
-        let lines = if self.mode == Mode::Help { self.help() } else { self.body(w) };
-        f.render_widget(Paragraph::new(lines), body);
-        f.render_widget(Paragraph::new(self.footer(w)), line(h - 1));
+        f.render_widget(Paragraph::new(self.body(w)), body);
+        f.render_widget(Paragraph::new(self.footer(w)).style(Style::new().reversed()), line(h - 1));
+        match self.mode {
+            Mode::Help => {
+                let all = KEYS.iter().chain(&FLAGS);
+                let lines: Vec<Line> = all
+                    .map(|(k, what)| match k.is_empty() {
+                        true => Line::from(format!("  {what}")),
+                        false => Line::from(vec![format!("{k:>12} ").bold(), (*what).into()]),
+                    })
+                    .collect();
+                let room = (h as usize).saturating_sub(4);
+                self.help_scroll = self.help_scroll.min(lines.len().saturating_sub(room));
+                let more = self.help_scroll + room < lines.len();
+                let foot = if more { " up and down scroll, any other key closes " } else { " any key closes this window " };
+                window(f, " fathom help ", foot, lines.into_iter().skip(self.help_scroll).collect());
+            }
+            Mode::Info => window(f, " Item info ", " any key closes this window ", self.info()),
+            Mode::Confirm => {
+                let what = match self.marked.len() {
+                    0 => self.rows.get(self.sel).map_or(String::new(), |r| format!("\"{}\"", r.label)),
+                    n => text::count(n as u64, "marked item"),
+                };
+                let lines = vec![
+                    Line::from(format!("Move {what} to the trash?")).centered(),
+                    Line::default(),
+                    Line::from(vec!["y".bold(), "es        ".into(), "n".bold(), "o".into()]).centered(),
+                ];
+                window(f, " Confirm ", "", lines);
+            }
+            Mode::Browse | Mode::Filter => {}
+        }
     }
 
-    /// Where you are, a folder at a time, each one clickable.
-    fn head(&mut self, room: usize) -> Line<'static> {
-        self.crumbs.clear();
-        if self.mode == Mode::Filter {
-            return Line::from(vec!["   filter: ".fg(pal::AMBER), fit_end(&self.filter, room.saturating_sub(12)).bold(), "▏".into()]);
+    fn title(&self, w: usize) -> Line<'static> {
+        let right = match &self.scan {
+            Some(s) => format!("Scanning... {:.1} s ", s.began().elapsed().as_secs_f64()),
+            None => format!("{:.1} s ", self.took.as_secs_f64()),
+        };
+        let name = concat!("fathom ", env!("CARGO_PKG_VERSION"), " ~ ");
+        let left = format!("{name}Use the arrow keys to navigate, press ");
+        let gap = w.saturating_sub(left.len() + 10 + right.len());
+        if gap == 0 {
+            return Line::from(fit(&format!("{name}press ? for help"), w));
         }
+        Line::from(vec![left.into(), "?".bold(), " for help".into(), " ".repeat(gap).into(), right.into()])
+    }
+
+    /// The folder you're in between dashes. Each folder in the path can be clicked.
+    fn place(&mut self, w: usize) -> Line<'static> {
+        self.crumbs.clear();
         let mut parts = Vec::new();
         {
             let t = self.tree.lock().unwrap();
@@ -85,47 +133,29 @@ impl App {
             }
             parts.push((ROOT, text::tilde(&t.root)));
         }
-        // when it doesn't fit, the folders in the middle go first
-        let long = |p: &[(u32, String)]| p.iter().map(|x| text::width(&x.1) + 3).sum::<usize>();
-        let mut cut = false;
-        while parts.len() > 2 && long(&parts) + 4 > room {
-            parts.remove(parts.len() - 2);
-            cut = true;
-        }
-        let one = room.saturating_sub(4) / parts.len();
-        let mut spans = vec![Span::raw("   ")];
-        let mut x = 3;
-        for (i, (id, name)) in parts.iter().rev().enumerate() {
-            if i > 0 {
-                let sep = if cut && i == 1 { " › … › " } else { " › " };
-                x += text::width(sep);
-                spans.push(sep.fg(pal::FAINT));
+        parts.reverse();
+        let what = match (self.mode, self.view) {
+            (Mode::Filter, _) => format!(" filter: {}_", self.filter),
+            _ if !self.filter.is_empty() => format!(" filter: {}", self.filter),
+            (_, View::Files) => " biggest files".into(),
+            (_, View::Types) => " by extension".into(),
+            _ => String::new(),
+        };
+        let slash = |i: usize| i > 0 && !(i == 1 && parts[0].1.ends_with('/'));
+        let path: String = parts.iter().enumerate().map(|(i, p)| if slash(i) { format!("/{}", p.1) } else { p.1.clone() }).collect();
+        let room = w.saturating_sub(6 + if what.is_empty() { 0 } else { text::width(&what) + 5 });
+        let shown = fit_end(&path, room);
+        if shown == path {
+            let mut x = 4;
+            for (i, (id, name)) in parts.iter().enumerate() {
+                let end = x + usize::from(slash(i)) + text::width(name);
+                self.crumbs.push((x as u16, end as u16, *id));
+                x = end;
             }
-            let name = if long(&parts) > room { fit_end(name, one.saturating_sub(3)) } else { name.clone() };
-            let end = x + text::width(&name);
-            self.crumbs.push((x as u16, end as u16, *id));
-            x = end;
-            spans.push(if i + 1 == parts.len() { name.fg(pal::TEXT).bold() } else { name.fg(pal::DIR) });
         }
-        Line::from(spans)
-    }
-
-    /// The folder's total, and how the scan is going.
-    fn status(&self) -> Line<'static> {
-        let what = if self.apparent { " long" } else { " on disk" };
-        let mut v = vec![
-            human(self.total.by(self.apparent)).fg(pal::TEXT).bold(),
-            what.fg(pal::DIM),
-            format!("  ·  {}", count(self.total.files, "file")).fg(pal::DIM),
-        ];
-        if let Some(s) = &self.scan {
-            const SPIN: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
-            let t = s.began().elapsed();
-            v.push(format!("  {} {:.1} s ", SPIN[t.as_millis() as usize / 100 % 8], t.as_secs_f64()).fg(pal::AMBER));
-        } else {
-            v.push(format!("  ·  {:.1} s ", self.took.as_secs_f64()).fg(pal::FAINT));
-        }
-        Line::from(v)
+        let line = format!("--- {shown} {}", if what.is_empty() { String::new() } else { format!("---{what} ") });
+        let rest = w.saturating_sub(text::width(&line));
+        Line::from(line + &"-".repeat(rest))
     }
 
     fn body(&mut self, w: usize) -> Vec<Line<'static>> {
@@ -136,126 +166,145 @@ impl App {
         if self.sel >= self.scroll + rows {
             self.scroll = self.sel + 1 - rows;
         }
+        // on the first item, show the way up above it too
+        if self.sel == 1 {
+            self.scroll = 0;
+        }
         // don't leave the bottom empty when there are rows above to fill it
         self.scroll = self.scroll.min(self.rows.len().saturating_sub(rows));
-        if self.rows.is_empty() {
+        if self.rows.iter().all(|r| r.up) {
             let say = match self.view {
-                _ if !self.filter.is_empty() => format!("nothing here has “{}” in its name", self.filter),
-                View::Types if self.scan.is_some() || self.types.is_some() => "adding up…".into(),
-                _ if self.scan.is_some() => "scanning…".into(),
-                View::Files => "no files of 1 MiB or more".into(),
-                _ => "empty".into(),
+                _ if !self.filter.is_empty() => "No matching items",
+                View::Types if self.scan.is_some() || self.types.is_some() => "Adding up...",
+                _ if self.scan.is_some() => "Scanning...",
+                View::Files => "No files of 1 MiB or more",
+                _ => "Empty directory",
             };
-            return vec![Line::from(format!("     {say}").fg(pal::DIM))];
+            let mut v: Vec<Line> = self.rows.iter().map(|_| self.row(0, w, (1, 1))).collect();
+            v.push(Line::from(format!("  {say}")));
+            return v;
         }
-        let widest = self.rows.iter().map(|r| text::width(&r.label) + 1).max().unwrap_or(0);
-        // the margin and icon, the bar, size, share and file count, and the gaps between
-        let bar_w = if w >= 100 { 24 } else if w >= 70 { 12 } else { 0 };
-        let files_w = if w >= 60 { 16 } else { 0 };
-        let fixed = 6 + bar_w + 3 + 6 + 6 + files_w;
-        let name_w = widest.min(w.saturating_sub(fixed)).max(8);
-        // against the biggest here, so the bars can be compared even when each is a small share
-        let most = self.rows.iter().map(|r| r.sums.by(self.apparent)).max().unwrap_or(0).max(1);
-        // mid-scan, the rows can be ahead of the folder's total
-        let sum = if self.view == View::Folders { self.rows.iter().map(|r| r.sums.by(self.apparent)).sum() } else { 0 };
-        let whole = self.total.by(self.apparent).max(sum).max(1);
-        let shown = self.scroll..(self.scroll + rows).min(self.rows.len());
-        shown.map(|i| self.row(i, name_w, bar_w, files_w > 0, (most, whole))).collect()
+        // bars are against the biggest here, and shares are of the whole folder; mid-scan the rows
+        // can be ahead of the folder's total
+        let by = |r: &Row| r.sums.by(self.apparent);
+        let most = self.rows.iter().map(by).max().unwrap_or(0).max(1);
+        let whole = self.total.by(self.apparent).max(most);
+        (self.scroll..(self.scroll + rows).min(self.rows.len())).map(|i| self.row(i, w, (most, whole))).collect()
     }
 
-    fn row(&self, i: usize, name_w: usize, bar_w: usize, files: bool, (most, whole): (u64, u64)) -> Line<'static> {
-        let r: &Row = &self.rows[i];
-        let (selected, marked) = (i == self.sel, self.marked.contains(&r.key));
-        let out = r.kind.skipped().is_some() || r.kind == Kind::Unreadable || !r.real && self.view == View::Folders;
-        let base = match r.dir {
-            _ if marked => Style::new().fg(pal::AMBER),
-            _ if out => Style::new().fg(pal::FAINT),
-            true => Style::new().fg(pal::DIR).add_modifier(Modifier::BOLD),
-            false => Style::new().fg(pal::TEXT),
-        };
-        let icon = if r.dir { "\u{f07b}  " } else { "\u{f15b}  " };
-        let label = if r.dir { format!("{}/", r.label) } else { r.label.clone() };
-        let label = if self.view == View::Files { fit(&fit_end(&label, name_w), name_w) } else { fit(&label, name_w) };
+    fn row(&self, i: usize, w: usize, (most, whole): (u64, u64)) -> Line<'static> {
+        let r = &self.rows[i];
         let by = r.sums.by(self.apparent);
-        let (full, left) = bar(by as f64 / most as f64, bar_w);
-        let share = by as f64 / whole as f64;
-        let mut v = vec![
-            Span::styled(if marked { "•" } else { " " }, Style::new().fg(pal::AMBER)),
-            Span::styled(if selected { "▎ " } else { "  " }, Style::new().fg(pal::DIR)),
-            Span::styled(icon, base.remove_modifier(Modifier::BOLD)),
-            Span::styled(label, base),
-            "   ".into(),
-            full.fg(pal::DIR),
-            "·".repeat(left).fg(pal::FAINT),
-            format!(" {:>5}", human(by)).fg(pal::TEXT),
-            format!(" {:>4} ", pct(share)).fg(pal::DIM),
-        ];
-        let trouble = r.kind.unread();
-        if !r.note.is_empty() {
-            v.push(format!(" {}", r.note).fg(if trouble { pal::ROSE } else { pal::FAINT }));
-        } else if self.sort == Sort::Date && r.mtime != 0 {
-            v.push(format!(" {}", text::ago(r.mtime)).fg(pal::DIM));
-        } else if files && (r.dir || !r.real) {
-            v.push(format!(" {}", count(r.sums.files, "file")).fg(pal::DIM));
+        let marked = self.marked.contains(&r.key);
+        let mut s = if r.up { " ".repeat(11) } else { format!("{} {} ", if marked { '*' } else { r.flag }, size(by)) };
+        let bar_w = (w / 7).max(10);
+        let share = format!("{:>5.1}%", by as f64 * 100.0 / whole as f64);
+        let bar = |n: usize| {
+            let full = (by as f64 / most as f64 * n as f64).round() as usize;
+            "#".repeat(full.min(n)) + &" ".repeat(n - full.min(n))
+        };
+        let graph = match self.graph {
+            _ if w < 40 => String::new(),
+            Graph::Bar => format!("[{}] ", bar(bar_w)),
+            Graph::Share => format!("[{share}] "),
+            Graph::Both => format!("[{share} {}] ", bar(bar_w)),
+            Graph::None => String::new(),
+        };
+        s += &if r.up { " ".repeat(graph.len()) } else { graph };
+        if self.counts {
+            let n = if r.dir && !r.up || self.view == View::Types { thousands(r.sums.files + u64::from(r.dirs)) } else { String::new() };
+            s += &format!("{n:>10} ");
         }
-        let l = Line::from(v);
-        if selected { l.style(Style::new().bg(pal::SEL)) } else { l }
+        if self.times || self.sort == Sort::Date {
+            s += &format!("{:>9} ", if r.mtime != 0 { text::ago(r.mtime) } else { String::new() });
+        }
+        s.push(if r.dir { '/' } else { ' ' });
+        let room = w.saturating_sub(text::width(&s));
+        s += &if self.view == View::Files { fit(&fit_end(&r.label, room), room) } else { fit(&r.label, room) };
+        let l = Line::from(Span::raw(s));
+        if i == self.sel { l.reversed() } else { l }
     }
 
     fn footer(&self, w: usize) -> Line<'static> {
         if let Some((m, _)) = &self.msg {
-            return Line::from(format!("    {}", fit(m, w.saturating_sub(5))).fg(pal::AMBER));
-        }
-        if self.mode == Mode::Help {
-            return Line::from("    ↑ ↓ scroll  ·  any other key closes".fg(pal::FAINT));
-        }
-        if self.mode == Mode::Filter {
-            return Line::from("    type part of a name  ·  enter opens  ·  tab keeps the filter  ·  esc clears it".fg(pal::FAINT));
+            return Line::from(fit(&format!(" {m}"), w));
         }
         if !self.marked.is_empty() {
-            let mut size = 0;
-            self.rows.iter().filter(|r| self.marked.contains(&r.key)).for_each(|r| size += r.sums.by(self.apparent));
-            return Line::from(format!("    {} marked, {}  ·  D trashes  ·  esc lets go", self.marked.len(), human(size)).fg(pal::AMBER));
+            let mut all = 0;
+            self.rows.iter().filter(|r| self.marked.contains(&r.key)).for_each(|r| all += r.sums.by(self.apparent));
+            let n = text::count(self.marked.len() as u64, "item");
+            return Line::from(fit(&format!(" {n} marked, {}   d trashes   esc clears", size(all).trim()), w));
         }
-        let mut v = vec![match self.view {
-            View::Folders => count(self.rows.len() as u64, "item"),
-            View::Files => "biggest files".into(),
-            View::Types => "by file ending".into(),
-        }];
-        if let Some(r) = self.rows.get(self.sel) {
-            v.insert(0, format!("{} bytes", thousands(r.sums.by(self.apparent))));
+        let star = |on| if on { "*" } else { " " };
+        let items = self.total.files + u64::from(self.dirs);
+        let end = format!("{}   Items: {}", size(self.total.size), thousands(items));
+        let used = 36 + text::width(&end);
+        if used + 10 > w {
+            return Line::from(fit(&format!(" Total: {}   Items: {}", size(self.total.by(self.apparent)).trim(), thousands(items)), w));
         }
-        if self.sort != Sort::Size {
-            v.push(format!("by {}", match self.sort {
-                Sort::Files => "number of files",
-                Sort::Date => "date",
-                _ => "name",
-            }));
-        }
-        if !self.filter.is_empty() {
-            v.push(format!("only “{}”", self.filter));
-        }
-        v.push("tab files and types".into());
-        v.push("? keys".into());
-        let mut out = String::from("    ");
-        for (i, p) in v.iter().enumerate() {
-            if text::width(&out) + 5 + text::width(p) > w {
-                break;
-            }
-            out += &format!("{}{p}", if i > 0 { "  ·  " } else { "" });
-        }
-        Line::from(out.fg(pal::FAINT))
+        Line::from(vec![
+            star(!self.apparent).into(),
+            "Total disk usage: ".bold(),
+            size(self.total.disk).into(),
+            "  ".into(),
+            star(self.apparent).into(),
+            "Apparent size: ".bold(),
+            end.into(),
+            " ".repeat(w - used - 10).into(),
+        ])
     }
 
-    fn help(&mut self) -> Vec<Line<'static>> {
-        self.help_scroll = self.help_scroll.min(KEYS.len().saturating_sub(self.height));
-        let one = |&(k, what): &(&'static str, &'static str)| {
-            if k.is_empty() {
-                Line::from(format!("   {what}").fg(pal::DIM))
-            } else {
-                Line::from(vec![format!("   {k:<13}").fg(pal::DIR).bold(), what.fg(pal::TEXT)])
-            }
+    fn info(&self) -> Vec<Line<'static>> {
+        let Some(r) = self.rows.get(self.sel) else { return Vec::new() };
+        let one = |k: &str, v: String| Line::from(vec![format!("{k:>14}: ").bold(), v.into()]);
+        let bytes = |n: u64| format!("{} ({})", size(n), thousands(n));
+        let kind = match (r.dir, r.flag, r.real) {
+            (_, _, false) => "Several files",
+            (_, '@', _) => "Symbolic link",
+            (true, ..) => "Directory",
+            (_, 'H', _) => "File with several names (hard links)",
+            _ => "File",
         };
-        KEYS.iter().skip(self.help_scroll).map(one).collect()
+        let mut v = vec![one("Name", r.label.clone()), one("Type", kind.into())];
+        if let Some(t) = &r.target {
+            v.push(one("Points to", text::clean(t.as_os_str())));
+        }
+        if !r.note.is_empty() {
+            v.push(one("Note", r.note.into()));
+        }
+        if r.mtime != 0 {
+            v.push(one("Changed", format!("{} ({})", text::iso(r.mtime).replace('T', " ").replace('Z', " UTC"), text::ago(r.mtime))));
+        }
+        v.push(one("Disk usage", bytes(r.sums.disk)));
+        v.push(one("Apparent size", bytes(r.sums.size)));
+        if r.dir || !r.real {
+            v.push(one("Files", thousands(r.sums.files)));
+            v.push(one("Directories", thousands(r.dirs.into())));
+        }
+        v
     }
+
+    /// What ncdu's first column says about an item.
+    pub fn flag(kind: Kind, bad: bool, link: bool, empty: bool) -> char {
+        match kind {
+            Kind::Unreadable | Kind::Partial => '!',
+            Kind::Excluded => '<',
+            k if k.skipped().is_some() => '>',
+            _ if bad => '.',
+            _ if link => '@',
+            Kind::Dir if empty => 'e',
+            _ => ' ',
+        }
+    }
+}
+
+/// A box in the middle of the screen, over what's there.
+fn window(f: &mut Frame, title: &'static str, foot: &'static str, lines: Vec<Line<'static>>) {
+    let area = f.area();
+    let wide = lines.iter().map(Line::width).max().unwrap_or(0).max(foot.len()) as u16 + 4;
+    let (w, h) = (wide.max(44).min(area.width), (lines.len() as u16 + 2).min(area.height));
+    let at = Rect { x: (area.width - w) / 2, y: (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, at);
+    let block = Block::bordered().title(title.bold()).title_bottom(Line::from(foot).right_aligned());
+    f.render_widget(Paragraph::new(lines).block(block), at);
 }

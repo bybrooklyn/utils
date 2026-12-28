@@ -4,20 +4,20 @@
 //! roughly how a filesystem keeps them.
 
 use crate::{
-    mounts::{self, Steps},
+    mounts::{self, Mount, Steps},
     tree::{Batch, KEEP, Kind, Link, ROOT, Sums, Tree},
 };
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    ffi::CStr,
+    ffi::{CStr, OsStr},
     fs, io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*},
@@ -59,6 +59,7 @@ impl Filter {
 pub struct Options {
     pub threads: usize,
     pub one_fs: bool,
+    pub follow: bool, // what symlinks point to, too
     pub excludes: Vec<String>,
     pub filter: Option<Filter>,
     pub top: usize, // how many of the biggest matching files to keep
@@ -67,7 +68,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { threads: threads(), one_fs: false, excludes: Vec::new(), filter: None, top: 0, types: false }
+        Options { threads: threads(), one_fs: false, follow: false, excludes: Vec::new(), filter: None, top: 0, types: false }
     }
 }
 
@@ -224,12 +225,13 @@ struct Shared {
     opts: Options,
     steps: Steps,
     mounted: HashSet<(u64, u64)>, // the folders mounts start at, so a subvolume mounted too counts once
+    seen: HashSet<(u64, u64)>, // with -L, the folders read before this walk
     inject: Injector<Task>,
     stealers: Vec<Stealer<Task>>,
     ids: AtomicU32,    // the next entry's number
     left: AtomicUsize, // tasks queued or being worked on
     asleep: AtomicUsize,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     nap: Mutex<()>,
     bell: Condvar,
 }
@@ -237,7 +239,7 @@ struct Shared {
 /// A scan under way. The tree fills in while it runs.
 pub struct Scan {
     pub tree: Arc<Mutex<Tree>>,
-    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
     boss: Option<thread::JoinHandle<Found>>,
     began: Instant,
     pub at: i64, // when it started, in unix seconds
@@ -253,53 +255,136 @@ pub fn start(root: &Path, opts: Options) -> io::Result<Scan> {
 /// Scans one folder of a tree again.
 pub fn again(tree: Arc<Mutex<Tree>>, node: u32, opts: Options) -> io::Result<Scan> {
     let path = tree.lock().unwrap().path(node);
-    let fd = Arc::new(OwnedFd::from(fs::File::open(&path)?));
-    let dev = fs::metadata(&path)?;
-    if !dev.is_dir() {
-        return Err(io::Error::from(io::ErrorKind::NotADirectory));
-    }
     // it has to be readable before what's known about it is thrown away
+    let fd = Arc::new(OwnedFd::from(fs::File::open(&path)?));
     fs::read_dir(&path)?;
-    let steps = Steps::new(&path, opts.one_fs, &mounts::all());
+    tree.lock().unwrap().clear(node);
+    more_files();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (t, st) = (tree.clone(), stop.clone());
+    let boss = thread::spawn(move || {
+        let mut all = All { mounts: mounts::all(), ..Default::default() };
+        walk(&t, node, &path, fd, &opts, &st, &mut all);
+        if opts.follow {
+            follow(&t, &path, &opts, &st, &mut all);
+        }
+        finish(&t, &opts, node, &mut all.found, all.links);
+        all.found
+    });
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    Ok(Scan { tree, stop, boss: Some(boss), began: Instant::now(), at })
+}
+
+/// What the threads found between them.
+#[derive(Default)]
+struct All {
+    mounts: Vec<Mount>,
+    found: Found,
+    links: Vec<Link>,
+    symlinks: Vec<Symlink>,
+    seen: HashSet<(u64, u64)>, // with -L, every folder read, by device and inode
+}
+
+/// A symlink to look behind once the folders that are really there have been read.
+struct Symlink {
+    dir: u32,
+    name: Box<[u8]>,
+    own: Sums,
+    mtime: i64,
+}
+
+/// Reads everything under `path` into `node`, on many threads, and waits for them.
+fn walk(tree: &Arc<Mutex<Tree>>, node: u32, path: &Path, fd: Arc<OwnedFd>, opts: &Options, stop: &Arc<AtomicBool>, all: &mut All) {
+    let steps = Steps::new(path, opts.one_fs, &all.mounts);
     let mounted = steps.entered().filter_map(|p| fs::metadata(p).ok()).map(|m| (m.dev(), m.ino())).collect();
-    let ids = {
-        let mut t = tree.lock().unwrap();
-        t.clear(node);
-        AtomicU32::new(t.nodes.len() as u32)
-    };
     let own: Vec<Worker<Task>> = (0..opts.threads.max(1)).map(|_| Worker::new_lifo()).collect();
-    let shared = Arc::new(Shared {
+    let s = Shared {
+        ids: AtomicU32::new(tree.lock().unwrap().nodes.len() as u32),
         tree: tree.clone(),
         steps,
         mounted,
+        seen: std::mem::take(&mut all.seen),
         inject: Injector::new(),
         stealers: own.iter().map(Worker::stealer).collect(),
-        ids,
         left: AtomicUsize::new(1),
         asleep: AtomicUsize::new(0),
-        stop: AtomicBool::new(false),
+        stop: stop.clone(),
         nap: Mutex::new(()),
         bell: Condvar::new(),
-        opts,
-    });
+        opts: opts.clone(),
+    };
+    let dev = look(fd.as_raw_fd(), c"").map_or(0, |m| dev(&m));
     let name = b".\0".as_slice().into();
-    shared.inject.push(Task::Folder(Folder { node, parent: Some(fd), name, dev: dev.dev(), step: Some(0), tries: 0 }));
-    more_files();
-    let s = shared.clone();
-    let boss = thread::spawn(move || {
-        let threads: Vec<_> = own.into_iter().map(|w| (s.clone(), w)).map(|(s, w)| thread::spawn(move || work(&s, &w))).collect();
-        let mut all = Found::default();
-        let mut links = Vec::new();
-        for t in threads {
-            let (found, l) = t.join().unwrap();
-            all.merge(found, s.opts.top);
-            links.extend(l);
-        }
-        finish(&s, node, &mut all, links);
-        all
+    s.inject.push(Task::Folder(Folder { node, parent: Some(fd), name, dev, step: Some(0), tries: 0 }));
+    let bags: Vec<Bag> = thread::scope(|scope| {
+        let s = &s;
+        let threads: Vec<_> = own.into_iter().map(|w| scope.spawn(move || work(s, &w))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    Ok(Scan { tree, shared, boss: Some(boss), began: Instant::now(), at })
+    all.seen = s.seen;
+    for b in bags {
+        all.found.merge(b.found, opts.top);
+        all.links.extend(b.links);
+        all.symlinks.extend(b.symlinks);
+        all.seen.extend(b.seen);
+    }
+}
+
+/// Goes through the symlinks (-L), in path order so two scans agree. What one points to counts under
+/// the link, unless it has been counted already: links can point at each other, or back up at a
+/// folder they're in.
+fn follow(tree: &Arc<Mutex<Tree>>, root: &Path, opts: &Options, stop: &Arc<AtomicBool>, all: &mut All) {
+    let home = mounts::of(&all.mounts, root).map(|m| m.path.clone());
+    while !all.symlinks.is_empty() && !stop.load(Relaxed) {
+        let mut links: Vec<(PathBuf, Symlink)> = {
+            let t = tree.lock().unwrap();
+            let full = |l: &Symlink| t.path(l.dir).join(OsStr::from_bytes(&l.name));
+            std::mem::take(&mut all.symlinks).into_iter().map(|l| (full(&l), l)).collect()
+        };
+        links.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, l) in links {
+            if stop.load(Relaxed) {
+                return;
+            }
+            let real = fs::canonicalize(&path).ok();
+            let Some((real, m)) = real.and_then(|r| fs::metadata(&r).ok().map(|m| (r, m))) else {
+                tree.lock().unwrap().node_mut(l.dir).own.add(l.own); // points nowhere: only the link itself
+                continue;
+            };
+            let on = mounts::of(&all.mounts, &real);
+            // whatever kind of filesystem the scan started on is fine
+            let away = on.filter(|m| Some(&m.path) != home.as_ref());
+            let skip = away.and_then(|m| m.skip().or(opts.one_fs.then_some(Kind::OtherDisk)));
+            if m.is_dir() {
+                let kind = if all.seen.contains(&(m.dev(), m.ino())) { Kind::Counted } else { skip.unwrap_or(Kind::Pending) };
+                let id = {
+                    let mut t = tree.lock().unwrap();
+                    let id = t.push(l.dir, &l.name, kind, Sums::default(), l.mtime);
+                    t.node_mut(id).link = true;
+                    id
+                };
+                if kind == Kind::Pending {
+                    match fs::File::open(&real) {
+                        Ok(f) => walk(tree, id, &real, Arc::new(f.into()), opts, stop, all),
+                        Err(_) => tree.lock().unwrap().node_mut(id).kind = Kind::Unreadable,
+                    }
+                }
+                continue;
+            }
+            if skip.is_some() {
+                tree.lock().unwrap().node_mut(l.dir).own.add(l.own);
+                continue;
+            }
+            let size = if m.is_file() { m.len() } else { 0 };
+            let sums = Sums { disk: m.blocks() * 512, size, files: 1 };
+            let beside = real.parent().and_then(|p| fs::metadata(p).ok()).is_some_and(|p| all.seen.contains(&(p.dev(), p.ino())));
+            // a hard link in the scan has been noted, and settles with this one by its inode
+            let other = beside && m.nlink() == 1;
+            let mut link = Link::new((m.dev(), m.ino()), l.dir, &l.name, sums, m.mtime());
+            (link.symlink, link.other) = (true, other);
+            all.links.push(link);
+        }
+    }
 }
 
 impl Scan {
@@ -318,8 +403,7 @@ impl Scan {
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Relaxed);
-        self.shared.bell.notify_all();
+        self.stop.store(true, Relaxed);
     }
 }
 
@@ -335,22 +419,22 @@ fn more_files() {
 }
 
 /// Once every folder is read: hard links get counted, and looked at like the other files.
-fn finish(s: &Shared, top: u32, found: &mut Found, links: Vec<Link>) {
-    let mut t = s.tree.lock().unwrap();
+fn finish(tree: &Mutex<Tree>, opts: &Options, top: u32, found: &mut Found, links: Vec<Link>) {
+    let mut t = tree.lock().unwrap();
     t.links.extend(links);
     t.settle_links();
     t.roll_up();
     let mut seen = HashSet::new();
-    for l in t.links.iter().filter(|l| !l.gone && t.under(l.dir, top)) {
-        if s.opts.types && l.counts() {
+    for l in t.links.iter().filter(|l| !l.gone && !l.other && t.under(l.dir, top)) {
+        if opts.types && l.counts() {
             found.types_add(&ext(&l.name).to_ascii_lowercase(), l.sums);
         }
-        if let Some(f) = s.opts.filter.as_ref().filter(|f| f.matches(&l.name, l.sums, l.mtime))
+        if let Some(f) = opts.filter.as_ref().filter(|f| f.matches(&l.name, l.sums, l.mtime))
             && seen.insert(l.id)
         {
             found.matched.add(l.sums);
             let (by, name) = (l.sums.by(f.apparent), l.name.clone());
-            found.keep(Hit { by, dir: l.dir, name, disk: l.sums.disk, size: l.sums.size, mtime: l.mtime, links: true }, s.opts.top);
+            found.keep(Hit { by, dir: l.dir, name, disk: l.sums.disk, size: l.sums.size, mtime: l.mtime, links: !l.symlink }, opts.top);
         }
     }
 }
@@ -364,10 +448,12 @@ struct Bag {
     big: Vec<(Item, Sums, i64)>,
     found: Found,
     links: Vec<Link>,
+    symlinks: Vec<Symlink>,
+    seen: Vec<(u64, u64)>,
     batch: Batch,
 }
 
-fn work(s: &Shared, own: &Worker<Task>) -> (Found, Vec<Link>) {
+fn work(s: &Shared, own: &Worker<Task>) -> Bag {
     let mut bag = Bag {
         buf: vec![0; 8192],
         names: Vec::new(),
@@ -376,6 +462,8 @@ fn work(s: &Shared, own: &Worker<Task>) -> (Found, Vec<Link>) {
         big: Vec::new(),
         found: Found::default(),
         links: Vec::new(),
+        symlinks: Vec::new(),
+        seen: Vec::new(),
         batch: Batch::default(),
     };
     let mut idle = 0;
@@ -417,7 +505,7 @@ fn work(s: &Shared, own: &Worker<Task>) -> (Found, Vec<Link>) {
         }
     }
     s.tree.lock().unwrap().take(&mut bag.batch);
-    (bag.found, bag.links)
+    bag
 }
 
 fn next(s: &Shared, own: &Worker<Task>) -> Option<Task> {
@@ -469,6 +557,12 @@ fn folder(s: &Shared, own: &Worker<Task>, mut f: Folder, bag: &mut Bag) {
     let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     let Some(me) = look(fd.as_raw_fd(), c"") else { return bag.batch.read(f.node, Sums::default(), Some(Kind::Unreadable), 0) };
     let dev = dev(&me);
+    if s.opts.follow {
+        if s.seen.contains(&(dev, me.stx_ino)) {
+            return bag.batch.read(f.node, Sums::default(), Some(Kind::Counted), 0);
+        }
+        bag.seen.push((dev, me.stx_ino));
+    }
     let mounted = f.step.is_some_and(|k| s.steps.at(k).mounted.is_some());
     if dev != f.dev && !mounted {
         // on btrfs, a subvolume inside another has a device number of its own
@@ -572,6 +666,10 @@ fn files(s: &Shared, fd: &OwnedFd, node: u32, bag: &mut Bag) -> (Sums, bool) {
             files: 1,
         };
         let mtime = st.stx_mtime.tv_sec;
+        if s.opts.follow && mode == libc::S_IFLNK {
+            bag.symlinks.push(Symlink { dir: node, name: name.into(), own: one, mtime });
+            continue;
+        }
         if st.stx_nlink > 1 {
             bag.links.push(Link::new((dev(&st), st.stx_ino), node, name, one, mtime));
             continue;
@@ -672,22 +770,27 @@ pub struct Small {
     pub name: Box<[u8]>,
     pub sums: Sums,
     pub mtime: i64,
-    pub links: bool,
+    pub links: bool,             // it has other names
+    pub target: Option<PathBuf>, // where it points, for a symlink
 }
 
-pub fn small(dir: &Path) -> io::Result<Vec<Small>> {
+pub fn small(dir: &Path, follow: bool) -> io::Result<Vec<Small>> {
     use std::os::unix::ffi::OsStringExt;
     let mut v = Vec::new();
     for e in fs::read_dir(dir)? {
         let e = e?;
-        let Ok(m) = e.metadata() else { continue };
-        let (disk, regular) = (m.blocks() * 512, m.is_file() || m.is_symlink());
-        // a big file has an entry already, unless it's a hard link counted under another name
-        if m.is_dir() || (m.len().max(disk) >= KEEP && m.nlink() == 1) {
+        let Ok(own) = e.metadata() else { continue };
+        let target = own.is_symlink().then(|| fs::read_link(e.path()).unwrap_or_default());
+        let behind = if follow && target.is_some() { fs::metadata(e.path()).ok() } else { None };
+        let followed = behind.is_some();
+        let m = behind.unwrap_or(own);
+        let (disk, links) = (m.blocks() * 512, followed || m.nlink() > 1);
+        // a big file has an entry already, unless it's a link counted under another name
+        if m.is_dir() || (m.len().max(disk) >= KEEP && !links) {
             continue;
         }
-        let sums = Sums { disk, size: if regular { m.len() } else { 0 }, files: 1 };
-        v.push(Small { name: e.file_name().into_vec().into(), sums, mtime: m.mtime(), links: m.nlink() > 1 });
+        let sums = Sums { disk, size: if m.is_file() || m.is_symlink() { m.len() } else { 0 }, files: 1 };
+        v.push(Small { name: e.file_name().into_vec().into(), sums, mtime: m.mtime(), links, target });
     }
     Ok(v)
 }
@@ -695,7 +798,7 @@ pub fn small(dir: &Path) -> io::Result<Vec<Small>> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::os::unix::fs::PermissionsExt;
 
     /// A folder for one test, removed after it.
     pub struct Temp(pub PathBuf);
@@ -794,6 +897,35 @@ pub mod tests {
             assert_eq!(unread, [t.find(&d.0.join("no")).unwrap()]);
             assert_eq!(t.node(ROOT).total.size, 10);
         }
+    }
+
+    #[test]
+    fn following_symlinks_counts_nothing_twice() {
+        use std::os::unix::fs::symlink;
+        let (d, far) = (Temp::new("follow"), Temp::new("follow-far"));
+        d.file("real/x", 100);
+        far.file("lib/y", 1000);
+        far.file("lib/deep/z", 10_000);
+        far.file("one", 5);
+        symlink("real/x", d.0.join("x-again")).unwrap(); // in the scan already
+        symlink(far.0.join("one"), d.0.join("one")).unwrap();
+        symlink(far.0.join("one"), d.0.join("real/one-again")).unwrap();
+        symlink(far.0.join("lib/deep"), d.0.join("a")).unwrap();
+        symlink(far.0.join("lib"), d.0.join("b")).unwrap(); // holds what a points to
+        symlink("..", d.0.join("real/up")).unwrap();
+        symlink("self", d.0.join("self")).unwrap();
+        symlink(&d.0, far.0.join("lib/home")).unwrap();
+        for _ in 0..5 {
+            let find = Some(Filter::default());
+            let (t, f) = scan(&d.0, Options { follow: true, filter: find, top: 99, types: true, ..Default::default() });
+            let t = t.lock().unwrap();
+            let size = |p: &str| t.node(t.find(&d.0.join(p)).unwrap()).total.size;
+            assert_eq!(t.node(ROOT).total.size, 11_105 + 4); // and the link to itself
+            assert_eq!((size("a"), size("b"), size("real")), (10_000, 1000, 100));
+            assert_eq!((f.matched.size, f.types.values().map(|s| s.size).sum::<u64>()), (11_105, 11_105));
+            assert!(t.nodes.iter().all(|n| n.kind != Kind::Pending));
+        }
+        assert_eq!(scan(&d.0, Options::default()).0.lock().unwrap().trouble(ROOT).1.len(), 0);
     }
 
     #[test]

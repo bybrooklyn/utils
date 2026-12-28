@@ -109,6 +109,8 @@ pub struct Node {
     pub kind: Kind,
     pub gone: bool,  // trashed, or replaced by a newer scan
     pub mount: bool, // something is mounted here
+    pub link: bool,  // a symlink that was followed
+    pub bad: bool,   // something under this folder couldn't be read
     pub dirs: u32,   // folders under this one
     pub mtime: i64,
     pub own: Sums,   // the folder itself and the small files right in it; for a file, the file
@@ -126,6 +128,8 @@ impl Node {
             kind: Kind::Pending,
             gone: false,
             mount: false,
+            link: false,
+            bad: false,
             dirs: 0,
             mtime: 0,
             own: Sums::default(),
@@ -134,7 +138,7 @@ impl Node {
     }
 }
 
-/// A file with more than one name. Each is counted once, under the first of its names in path order.
+/// A file with more than one name: hard links, and with -L symlinks too. Each is counted once, under the first of its names in path order.
 #[derive(Clone, Debug)]
 pub struct Link {
     pub id: (u64, u64), // device and inode
@@ -143,12 +147,14 @@ pub struct Link {
     pub sums: Sums,
     pub mtime: i64,
     pub gone: bool,
+    pub symlink: bool,
+    pub other: bool, // a symlink to a file that's in the scan anyway, so never the name it counts under
     counted: Option<u32>, // the file's own entry, or the folder it was added to
 }
 
 impl Link {
     pub fn new(id: (u64, u64), dir: u32, name: &[u8], sums: Sums, mtime: i64) -> Link {
-        Link { id, dir, name: name.into(), sums, mtime, gone: false, counted: None }
+        Link { id, dir, name: name.into(), sums, mtime, gone: false, symlink: false, other: false, counted: None }
     }
 
     /// Whether this is the name the file is counted under.
@@ -324,16 +330,18 @@ impl Tree {
     /// after the folder it's in.
     pub fn roll_up(&mut self) {
         for n in &mut self.nodes {
-            (n.total, n.dirs) = (n.own, 0);
+            (n.total, n.dirs, n.bad) = (n.own, 0, false);
         }
         for i in (1..self.nodes.len()).rev() {
             let n = &self.nodes[i];
             if n.gone || n.parent == NONE {
                 continue; // trashed, or not written in yet
             }
+            let bad = n.bad || n.kind.unread();
             let (parent, total, dirs) = (n.parent as usize, n.total, n.dirs + u32::from(n.kind != Kind::File));
             self.nodes[parent].total.add(total);
             self.nodes[parent].dirs += dirs;
+            self.nodes[parent].bad |= bad;
         }
     }
 
@@ -358,10 +366,12 @@ impl Tree {
         }
         links.sort_unstable_by_key(|l| l.id);
         for names in links.chunk_by_mut(|a, b| a.id == b.id) {
-            let here = names.iter_mut().filter(|l| !l.gone && (gone.is_empty() || !gone.contains(&l.dir)));
+            let here = names.iter_mut().filter(|l| !l.gone && !l.other && (gone.is_empty() || !gone.contains(&l.dir)));
             let Some(l) = here.min_by(|a, b| self.link_order(a, b)) else { continue };
             l.counted = Some(if l.sums.size.max(l.sums.disk) >= KEEP {
-                self.push(l.dir, &l.name, Kind::File, l.sums, l.mtime)
+                let id = self.push(l.dir, &l.name, Kind::File, l.sums, l.mtime);
+                self.node_mut(id).link = l.symlink;
+                id
             } else {
                 self.node_mut(l.dir).own.add(l.sums);
                 l.dir
